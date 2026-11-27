@@ -140,13 +140,14 @@ export function excerpt(markdown: string, length = 200) {
   return text.length > length ? `${text.slice(0, length - 1)}…` : text;
 }
 
-export type SourceInput = { url: string; title: string; publisher: string; publishedAt?: string; facts: string[]; reservations: string[] };
+export type SourceInput = { url: string; title: string; publisher: string; publishedAt?: string; facts: string[]; reservations: string[]; provenance?: unknown[] };
 
 /** A source note only ever contains what the author supplied; nothing is inferred or completed. */
 export function serializeSource(source: SourceInput, accessedAt: string) {
   const doc = new Document({
     type: "source", url: source.url, title: source.title, publisher: source.publisher,
     ...(source.publishedAt ? { published_at: source.publishedAt } : {}), accessed_at: accessedAt,
+    ...(source.provenance?.length ? { provenance: source.provenance } : {}),
   });
   const list = (items: string[]) => items.length ? items.map((item) => `- ${item}`).join("\n") : "_Aucune._";
   return `---\n${doc.toString({ lineWidth: 0 })}---\n\n# ${source.title}\n\n<${source.url}>\n\n## Faits utilisés\n\n${list(source.facts)}\n\n## Réserves\n\n${list(source.reservations)}\n`;

@@ -512,7 +512,7 @@ export function createPublicationStore({ vault, db, now = () => new Date() }: { 
     messages: z.array(z.object({ body: z.string().trim().min(1).max(10_000), sources: z.array(z.number().int().min(0)).min(1).max(20) }).strict()).min(1).max(10),
     sources: z.array(z.object({
       url: z.string().max(2_000).refine(value => /^https?:\/\//i.test(value), "URL http(s) attendue."), title: z.string().trim().min(1).max(300), publisher: z.string().trim().min(1).max(200),
-      publishedAt: day.optional(), accessedAt: day, facts: z.array(z.string().trim().min(1).max(1_000)).min(1).max(30), reservations: z.array(z.string().trim().min(1).max(1_000)).max(10),
+      publishedAt: day.optional(), accessedAt: day, facts: z.array(z.string().trim().min(1).max(1_000)).min(1).max(30), reservations: z.array(z.string().trim().min(1).max(1_000)).max(10), provenance: z.array(z.unknown()).max(30).optional(),
     }).strict()).min(1).max(20),
     watch: z.record(z.string(), z.unknown()),
   }).strict();

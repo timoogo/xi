@@ -78,6 +78,20 @@ export function migrateWatchDecisions(db: Database.Database) {
     );
     CREATE INDEX IF NOT EXISTS watch_decision_agent ON watch_decision (agent_id, at);
     CREATE INDEX IF NOT EXISTS watch_decision_owner ON watch_decision (owner, at);
+    CREATE TABLE IF NOT EXISTS watch_decision_history (
+      id TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL,
+      owner TEXT NOT NULL,
+      story_id TEXT,
+      draft_id TEXT,
+      lane TEXT,
+      outcome TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      visibility TEXT,
+      at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS watch_decision_history_agent ON watch_decision_history (owner, agent_id, at);
+    INSERT OR IGNORE INTO watch_decision_history SELECT * FROM watch_decision;
   `);
 }
 
@@ -142,7 +156,12 @@ export function createPublisher({ db, accounts, sources, publications, settings,
 }) {
   migrateWatchDecisions(db);
   const decide = (agent: WatchAgent, entry: { story?: string; draft?: string; lane?: string; outcome: Outcome; reason: string; visibility?: string; id?: string }) => {
-    const result = db.prepare("INSERT OR IGNORE INTO watch_decision VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(entry.id ?? `${entry.outcome}:${randomUUID()}`, agent.id, agent.owner, entry.story ?? null, entry.draft ?? null, entry.lane ?? null, entry.outcome, entry.reason, entry.visibility ?? null, now());
+    const args = [entry.id ?? `${entry.outcome}:${randomUUID()}`, agent.id, agent.owner, entry.story ?? null, entry.draft ?? null, entry.lane ?? null, entry.outcome, entry.reason, entry.visibility ?? null, now()] as const;
+    const result = db.transaction(() => {
+      const inserted = db.prepare("INSERT OR IGNORE INTO watch_decision VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(...args);
+      db.prepare("INSERT OR IGNORE INTO watch_decision_history VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(...args);
+      return inserted;
+    })();
     if (result.changes) editorialDecision(entry.outcome, agent.id, entry.story);
     return result;
   };
@@ -498,8 +517,8 @@ export function planAlerts(db: Database.Database, queue: JobQueue, agents: Watch
   return planned;
 }
 
-/** Decisions older than 90 days are removed. */
+/** Technical decision rows are retained for 30 days; the durable history is independent. */
 export function purgeDecisions(db: Database.Database, now: number) {
   migrateWatchDecisions(db);
-  return db.prepare("DELETE FROM watch_decision WHERE at < ?").run(now - 90 * DAY).changes;
+  return db.prepare("DELETE FROM watch_decision WHERE at < ?").run(now - 30 * DAY).changes;
 }

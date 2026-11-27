@@ -23,6 +23,7 @@ import { admit } from "../src/lib/watch/orchestrator";
 import { tick, windowHandlers } from "../src/lib/watch/worker";
 import { defaultSchedule } from "../src/lib/xiagents/schedule";
 import { bindTo } from "./helpers/llm";
+import { parseIndex } from "../src/lib/publications/markdown";
 
 const claim = (label: string, text: string, quotes: string[], kind = "fact", status = "corroborated", attribution: string | null = null): DraftClaim => ({ label, text, kind, status, attribution, quotes: quotes.map(quote => ({ quote, publisher: "Éditeur" })) });
 
@@ -152,6 +153,13 @@ test("drafting: sourced private post, Markdown on disk, never a fixture, isolati
   // Markdown on disk: a real draft, never labelled as a fixture.
   const path = (w.db.prepare("SELECT path FROM publication WHERE id = ?").get(id) as { path: string }).path;
   const index = await readFile(join(w.root, path, "index.md"), "utf8");
+  const watch = (parseIndex(index).doc.toJS() as { watch: { author: { id: string; owner: string }; claims: { n: number; messages: number[]; evidence: { source: number; quote: string; publisher: string; url: string }[] }[] } }).watch;
+  assert.equal(watch.author.id, w.agentId);
+  assert.equal(watch.author.owner, "alice");
+  assert.deepEqual(watch.claims.map(claim => claim.n), [1, 2]);
+  assert.deepEqual(watch.claims[0].messages, [1]);
+  assert.equal(watch.claims[0].evidence.length, 2);
+  assert.ok(watch.claims.flatMap(claim => claim.evidence).every(evidence => evidence.source >= 1 && evidence.quote && evidence.publisher && evidence.url));
   for (const field of ["status: draft", "visibility: private", "generated_by: watch-draft-v1", "review: pending", `story: ${story}`, "model: modele-local", "prompt_version: redaction-5.0", "importance: 0.7", "lane: night"]) assert.ok(index.includes(field), field);
   assert.ok(!index.includes("test_content") && !(await readFile(join(w.root, path, draft.messages[0].file), "utf8")).includes("Contenu de test fictif"));
   assert.equal((await readdir(join(w.root, path, "_sources"))).length, 2);
@@ -173,6 +181,9 @@ test("drafting: sourced private post, Markdown on disk, never a fixture, isolati
   assert.deepEqual(diagnostics.drafts.map(d => [d.id, d.review, d.messages.length, d.sources.length]), [[id, "pending", 1, 2]]);
   assert.match(diagnostics.drafts[0].messages[0].prose, /^Le Parlement/); assert.match(diagnostics.drafts[0].messages[0].sources, /^## Sources/);
   await assert.rejects(watchDiagnostics({ db: w.db, accounts: w.accounts, sources: w.sources, publications: restarted, owner: "bob", agentId: w.agentId, autoPublish: false }), /introuvable/);
+  // Evidence remains in the vault after its temporary database records are removed.
+  w.db.prepare("DELETE FROM watch_claim WHERE agent_id = ? AND story_id = ?").run(w.agentId, story);
+  assert.deepEqual((parseIndex(await readFile(join(w.root, path, "index.md"), "utf8")).doc.toJS() as { watch: unknown }).watch, watch);
 });
 
 test("drafting: threads only when justified, hallucinations corrected or held, consistency check, outage", { timeout: 30_000 }, async t => {

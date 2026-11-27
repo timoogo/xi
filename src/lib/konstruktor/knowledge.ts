@@ -9,6 +9,7 @@ import { KNOWLEDGE_SYSTEM, knowledgeAnswerSchema, screenKnowledge } from "./extr
 import type { PublicationStore } from "../publications/store";
 import type { TopicStore } from "../topics/store";
 import { humanDecision } from "../topics/relations";
+import { saveAgentReport } from "../xiagents/reports";
 
 /** Private provenance index; concepts and relations themselves remain in the existing topic stores. */
 export function migrateAgentKnowledge(db: Database.Database) {
@@ -18,7 +19,7 @@ export function migrateAgentKnowledge(db: Database.Database) {
 const schema = z.object({ publication: z.uuid(), agent: z.uuid(), revision: z.string().min(1).max(200) }).strict();
 export const KNOWLEDGE_TASK: SystemTask<z.infer<typeof schema>> = {
   input: schema, internal: true,
-  async run({ owner, input, services, llm, log }) {
+  async run({ owner, input, services, llm, log, jobId, now }) {
     if (!services.publications || !services.relations) throw new Error("Services de connaissances indisponibles.");
     const agent = (await services.accounts.watchAgents()).find(item => item.id === input.agent && item.owner === owner);
     if (!agent) throw new Error("ΞAgent indisponible.");
@@ -98,6 +99,10 @@ export const KNOWLEDGE_TASK: SystemTask<z.infer<typeof schema>> = {
       services.db.prepare("DELETE FROM xi_agent_knowledge WHERE owner = ? AND agent = ? AND publication = ?").run(owner, agent.id, publication.id);
       const insert = services.db.prepare("INSERT OR IGNORE INTO xi_agent_knowledge VALUES (?, ?, ?, ?, ?, ?)");
       for (const item of resolved.values()) insert.run(owner, agent.id, publication.id, publication.contentRevision, item.id, item.quote);
+      saveAgentReport(services.db, { id: jobId, owner, agentId: agent.id, publicationId: publication.id, createdAt: now(), data: {
+        summary: `${resolved.size} concepts (${reused} réutilisés, ${created} créés), ${validated} relations validées, ${proposed} proposées ; ${kept} décisions humaines conservées.`,
+        sources: publication.sources.map(source => ({ title: source.title, url: source.url, publisher: source.publisher, claims: source.claims ?? [] })),
+      } });
     })();
     log("info", `Terminé : ${resolved.size} concepts (${reused} réutilisés, ${created} créés, ${ignored} ignorés), ${validated} relations validées automatiquement, ${proposed} proposées, ${kept} décisions humaines conservées.`);
     return { outcome: "done", concepts: resolved.size, reused, created, ignored, relations: proposed + validated, validated, kept };

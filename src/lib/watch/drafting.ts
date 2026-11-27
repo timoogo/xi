@@ -42,7 +42,8 @@ export const consistencySchema = z.object({
 
 export type DraftClaim = {
   label: string; text: string; kind: string; attribution: string | null; status: string;
-  quotes: { itemId?: string; publisher?: string; quote: string; url?: string }[];
+  id?: string; independent?: number;
+  quotes: { itemId?: string; publisher?: string; quote: string; url?: string; lineage?: number; official?: boolean; trust?: string; provenance?: unknown }[];
 };
 const ESTABLISHED = new Set(["corroborated", "primary"]);
 const USABLE = new Set(["corroborated", "primary", "qualified"]);
@@ -140,7 +141,7 @@ export function prepareDraft(db: Database.Database, queue: JobQueue, agent: Watc
 }
 
 type CandidateRow = { story_id: string; story_version: number; status: string; lane: string | null; topic_id: string | null; relevance: number | null; novelty: number | null; importance: number | null; related_publication_id: string | null; data: string; prompt_version: string };
-type ClaimRow = { text: string; kind: string; attribution: string | null; status: string; evidence: string };
+type ClaimRow = { id: string; text: string; kind: string; attribution: string | null; status: string; evidence: string; independent_count: number };
 type Attempt = { format: string; messages: number; problems: string[] };
 type Drafting = { attempts: Attempt[]; final?: DraftOutput; declined?: string };
 
@@ -177,9 +178,9 @@ export async function writeCandidateDraft({ db, accounts, topics, publications, 
   const maxAttempts = 1 + rules.correctionAttempts;
   const { inference, resolved } = binding;
   const model = resolved.model;
-  const claims: DraftClaim[] = db.prepare<[string, string], ClaimRow>("SELECT text, kind, attribution, status, evidence FROM watch_claim WHERE agent_id = ? AND story_id = ? ORDER BY position").all(agentId, storyId)
+  const claims: DraftClaim[] = db.prepare<[string, string], ClaimRow>("SELECT id, text, kind, attribution, status, evidence, independent_count FROM watch_claim WHERE agent_id = ? AND story_id = ? ORDER BY position").all(agentId, storyId)
     .filter(claim => USABLE.has(claim.status))
-    .map((claim, i) => ({ label: `A${i + 1}`, text: claim.text, kind: claim.kind, attribution: claim.attribution, status: claim.status, quotes: (JSON.parse(claim.evidence) as { quotes: DraftClaim["quotes"] }).quotes }));
+    .map((claim, i) => ({ label: `A${i + 1}`, id: claim.id, independent: claim.independent_count, text: claim.text, kind: claim.kind, attribution: claim.attribution, status: claim.status, quotes: (JSON.parse(claim.evidence) as { quotes: DraftClaim["quotes"] }).quotes }));
   if (!claims.some(claim => ESTABLISHED.has(claim.status))) return { outcome: "held", reason: "Aucune affirmation établie à rédiger." };
   // A thread needs distinct verified claims, one new per message: never padded.
   if (format === "thread" && claims.length < rules.minThreadMessages) return { outcome: "held", reason: `Un thread demande au moins ${rules.minThreadMessages} affirmations vérifiées distinctes ; cette information n’en a que ${claims.length}. Choisissez un post.` };
@@ -245,23 +246,30 @@ export async function writeCandidateDraft({ db, accounts, topics, publications, 
   const items = new Map<string, { title: string; url: string; publisher: string; published_at: string | null; fetched_at: number }>();
   const order: string[] = [];
   const facts = new Map<string, Set<string>>();
+  const provenances = new Map<string, Map<string, unknown>>();
+  let missingEvidence = false;
   const messageSources = final.messages.map(message => {
     const used: number[] = [];
     for (const quote of message.claims.flatMap(label => byLabel.get(label)?.quotes ?? [])) {
-      if (!quote.itemId) continue;
+      if (!quote.itemId) { missingEvidence = true; continue; }
       if (!items.has(quote.itemId)) {
         const item = db.prepare<[string], { title: string; url: string; publisher: string; published_at: string | null; fetched_at: number }>("SELECT title, url, publisher, published_at, fetched_at FROM watch_item WHERE id = ?").get(quote.itemId);
-        if (!item) continue;
+        if (!item) { missingEvidence = true; continue; }
         items.set(quote.itemId, item);
         order.push(quote.itemId);
       }
       facts.set(quote.itemId, (facts.get(quote.itemId) ?? new Set()).add(quote.quote));
+      if (quote.provenance !== undefined) {
+        const records = provenances.get(quote.itemId) ?? new Map<string, unknown>();
+        records.set(JSON.stringify(quote.provenance), quote.provenance);
+        provenances.set(quote.itemId, records);
+      }
       const index = order.indexOf(quote.itemId);
       if (!used.includes(index)) used.push(index);
     }
     return used;
   });
-  if (messageSources.some(used => !used.length)) return { outcome: "held", reason: "Un message n’a plus de source disponible (actualité expirée)." };
+  if (missingEvidence || messageSources.some(used => !used.length)) return { outcome: "held", reason: "Une preuve n’a plus de source disponible (actualité expirée)." };
   const id = draftId(agentId, storyId, candidate.story_version);
   const saved = await publications.saveWatchDraft(agent.owner, agentId, {
     id, summary: final.summary, topicIds: [candidate.topic_id],
@@ -271,6 +279,7 @@ export async function writeCandidateDraft({ db, accounts, topics, publications, 
       return {
         url: item.url, title: item.title, publisher: item.publisher, ...(item.published_at ? { publishedAt: item.published_at.slice(0, 10) } : {}),
         accessedAt: new Date(item.fetched_at).toISOString().slice(0, 10), facts: [...facts.get(itemId)!],
+        ...(provenances.has(itemId) ? { provenance: [...provenances.get(itemId)!.values()] } : {}),
         reservations: ["Seul le résumé publié dans le flux a été consulté.", ...(isOfficialUrl(item.url) ? ["Source officielle : primaire pour ses propres actes et déclarations, pas une confirmation indépendante du reste."] : [])],
       };
     }),
@@ -278,7 +287,22 @@ export async function writeCandidateDraft({ db, accounts, topics, publications, 
       story: storyId, story_version: candidate.story_version, model, llm_instance: resolved.instance.key, prompt_version: DRAFT_PROMPT_VERSION, evaluation_prompt_version: candidate.prompt_version || PROMPT_VERSION,
       lane: candidate.lane, scores: { relevance: candidate.relevance, novelty: candidate.novelty, importance: candidate.importance },
       related_publication: candidate.related_publication_id, attempts: drafting.attempts.length,
-      claims: final.messages.flatMap(message => message.claims).filter((label, i, all) => all.indexOf(label) === i).map(label => { const claim = byLabel.get(label)!; return { text: claim.text, kind: claim.kind, status: claim.status, attribution: claim.attribution }; }),
+      author: { id: agent.id, handle: agent.handle, owner: agent.owner },
+      claims: final.messages.flatMap(message => message.claims).filter((label, i, all) => all.indexOf(label) === i).map((label, i) => {
+        const claim = byLabel.get(label)!;
+        return {
+          n: i + 1, text: claim.text, kind: claim.kind, status: claim.status, attribution: claim.attribution,
+          messages: final.messages.flatMap((message, index) => message.claims.includes(label) ? [index + 1] : []),
+          independent: claim.independent,
+          origin: { claim: claim.id, story: storyId, story_version: candidate.story_version },
+          evidence: claim.quotes.map(quote => {
+            const item = items.get(quote.itemId!)!;
+            return { source: order.indexOf(quote.itemId!) + 1, quote: quote.quote, publisher: quote.publisher ?? item.publisher, url: quote.url ?? item.url,
+              ...(quote.lineage === undefined ? {} : { lineage: quote.lineage }), ...(quote.official === undefined ? {} : { official: quote.official }),
+              ...(quote.trust === undefined ? {} : { trust: quote.trust }), ...(quote.provenance === undefined ? {} : { provenance: quote.provenance }) };
+          }),
+        };
+      }),
     },
   });
   // The validated revision: automatic publication refuses a draft changed since.
