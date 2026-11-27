@@ -3,6 +3,7 @@ import { cp, mkdir } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import Database from "better-sqlite3";
 import { createAccountStore } from "../accounts/store";
+import { migrateAccountConfig } from "../config/account-store";
 import { migrateArbitrations } from "../arbiter/arbitration";
 import { migrateAvatarPreferences } from "../avatar-preferences";
 import { migrateGraphIndex } from "../graph/index-db";
@@ -37,7 +38,7 @@ export function migrateSchemas(db: Database.Database) {
   for (const migrate of [
     migrateAvatarPreferences, migratePublicationIndex, migrateGraphIndex, migrateWatchJobs, migrateOrchestrator, migrateWatchWorker, migrateSystemAgents, migrateInstanceOwner,
     migrateLLM, migrateWatchHosts, migrateWatchItems, migrateWatchCollection, migrateSourceTrust, migrateWatchCandidates, migrateWatchDecisions, migrateEditorialQueue,
-    migrateArbitrations, migratePublicationFormat, migrateKonstruktor, migrateSuggestions, migrateAgentPins,
+    migrateArbitrations, migratePublicationFormat, migrateKonstruktor, migrateSuggestions, migrateAgentPins, migrateAccountConfig,
   ]) migrate(db);
 }
 

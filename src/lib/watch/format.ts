@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { defineDomain } from "../config/types";
+import { resolveSettings } from "../config/resolver";
 
 /**
  * Publication format limits (client-safe, no server import). Global per owner (Paramètres →
@@ -41,6 +43,18 @@ export const formatSettingsSchema = z.object(fields).strict().superRefine((forma
 /** Agent overrides: every field optional; consistency is checked once merged (`resolveFormat`). */
 export const formatOverridesSchema = z.object(fields).partial().strict();
 export type FormatOverrides = z.infer<typeof formatOverridesSchema>;
+
+/** The existing complete owner format and optional watch overrides remain their own stores. */
+export const formatDomain = defineDomain<FormatSettings>({
+  namespace: "format", fields, native: DEFAULT_FORMAT, levels: [], check: formatProblems,
+});
+
+export function resolveFormatDetailed(global: FormatSettings | null | undefined, overrides: FormatOverrides | null | undefined) {
+  return resolveSettings(formatDomain, {
+    ...(global ? { account: { values: global, valid: true } } : {}),
+    ...(overrides ? { agent: { values: overrides, valid: true, baseline: [] } } : {}),
+  });
+}
 
 export type ResolvedFormat = { ok: true; format: FormatSettings } | { ok: false; problems: string[] };
 export function resolveFormat(global: FormatSettings, overrides: FormatOverrides | null | undefined): ResolvedFormat {

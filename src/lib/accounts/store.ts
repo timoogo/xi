@@ -1,4 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { readAgentConfig, patchAgentConfigDocument } from "../config/agent-store";
+import { accountConfig } from "../config/account-store";
+import { resolveSettings } from "../config/resolver";
+import type { ConfigDomain, Env } from "../config/types";
+import { autonomyDomain } from "../xiagents/autonomy";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
@@ -115,6 +120,9 @@ export function createAccountStore({ vault, db, topics, beforeStep }: { vault: V
     const now = new Date().toISOString();
     const { handle, name, description, ...config } = draft;
     const doc = existing?.parsed.doc ?? new Document({});
+    // New agents adopt the native autonomy defaults; older generators without this
+    // marker keep their former behavior through the compatibility layer.
+    if (!existing) doc.set("configBaseline", ["autonomy-level"]);
     doc.set("editorial", { ...config, updatedAt: now, updatedBy: owner, revision: randomUUID() });
     const content = serializeGenerator({ id, slug: handle, title: name, ownerId: owner, visibility: existing?.parsed.generator.visibility ?? "public", createdAt: existing?.account.createdAt ?? now }, description, doc);
     await writeAtomic(journal, encode({ oldHandle: existing?.account.handle ?? handle, handle, content }));
@@ -247,11 +255,24 @@ export function createAccountStore({ vault, db, topics, beforeStep }: { vault: V
       id: entry.account.id, handle: entry.account.handle, owner: entry.account.owner, active: entry.account.editorial.active,
       primaryTopicId: entry.account.editorial.primaryTopicId, secondaryTopicIds: entry.account.editorial.secondaryTopicIds, modelRef: entry.account.editorial.modelRef, watch: watchOf(entry),
       schedule: scheduleOf(entry), pause: pauseOf(entry), profile: profileOf(entry), createdAt: entry.account.createdAt, llm: llmOf(entry),
+      autonomy: resolveSettings(autonomyDomain, { env: process.env, account: accountConfig(db, entry.account.owner, autonomyDomain), agent: readAgentConfig(entry.parsed.doc, autonomyDomain) }),
     }] : []));
   }
 
   const raw = (entry: Entry) => entry.parsed.doc.toJS() as Record<string, unknown>;
   const persist = (entry: Entry) => writeAtomic(entry.path, serializeGenerator(entry.parsed.generator, entry.parsed.description, entry.parsed.doc));
+  async function agentConfig<T extends Record<string, unknown>>(owner: string, id: string, domain: ConfigDomain<T>) {
+    return exclusive(async () => readAgentConfig((await owned(owner, id)).parsed.doc, domain));
+  }
+  async function patchAgentConfig<T extends Record<string, unknown>>(owner: string, id: string, domain: ConfigDomain<T>, input: unknown, options: { env?: Env } = {}) {
+    return exclusive(async () => {
+      const entry = await owned(owner, id);
+      const before = entry.parsed.doc.toString();
+      const result = patchAgentConfigDocument(entry.parsed.doc, domain, input, owner, options.env);
+      if (before !== entry.parsed.doc.toString()) await persist(entry);
+      return result;
+    });
+  }
   const scheduleOf = (entry: Entry): ResolvedSchedule => readSchedule(raw(entry).schedule);
   /** Pause details only matter while the watch is paused (older writers toggle `watch.paused` alone). */
   function pauseOf(entry: Entry): Pause | null {
@@ -424,7 +445,7 @@ export function createAccountStore({ vault, db, topics, beforeStep }: { vault: V
       return !(await listDir(directory)).some(e => e.name === wanted);
     });
   }
-  return { list, getOwned, update, propose, confirm, savePreset, setWatchPolicy, watchAgents, setAvatar, createAgent, setSchedule, setProfile, setLLM, reassignLLM, pauseAgent, resumeAgent, resumeDue, handleAvailable,
+  return { list, getOwned, update, propose, confirm, savePreset, setWatchPolicy, watchAgents, setAvatar, createAgent, setSchedule, setProfile, setLLM, reassignLLM, pauseAgent, resumeAgent, resumeDue, handleAvailable, agentConfig, patchAgentConfig,
     llm: (owner: string, id: string) => exclusive(async () => llmOf(await owned(owner, id))),
     schedule: (owner: string, id: string) => exclusive(async () => scheduleOf(await owned(owner, id))),
     profile: (owner: string, id: string) => exclusive(async () => profileOf(await owned(owner, id))),

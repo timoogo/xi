@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { defineDomain } from "../config/types";
+import { resolveSettings } from "../config/resolver";
 
 /**
  * LLM providers: shared contract (client-safe, no server import).
@@ -44,6 +46,33 @@ export type InferenceOptions = z.infer<typeof inferenceOptionsSchema>;
 /** Fully resolved parameters handed to the client (contextSize stays optional: model default). */
 export type ResolvedInferenceOptions = { temperature: number; maxTokens: number; contextSize: number | null; timeoutMs: number };
 export const BUILTIN_INFERENCE_OPTIONS: ResolvedInferenceOptions = { temperature: 0, maxTokens: 2_048, contextSize: null, timeoutMs: 180_000 };
+
+/** Read-only adapter for the existing instance and agent option stores. */
+export const llmOptionsDomain = defineDomain<ResolvedInferenceOptions>({
+  namespace: "llm.options",
+  fields: {
+    temperature: inferenceOptionsSchema.shape.temperature.unwrap(),
+    maxTokens: inferenceOptionsSchema.shape.maxTokens.unwrap(),
+    contextSize: inferenceOptionsSchema.shape.contextSize.unwrap().nullable(),
+    // The existing environment parser accepts positive timeouts below 5 seconds.
+    timeoutMs: z.number().positive().max(600_000),
+  },
+  native: BUILTIN_INFERENCE_OPTIONS,
+  levels: [],
+});
+
+export function resolveInferenceOptionsDetailed(input: {
+  installationTimeoutMs?: number;
+  instance?: InferenceOptions | null;
+  instanceKey?: string;
+  agent?: InferenceOptions | null;
+} = {}) {
+  const domain = { ...llmOptionsDomain, installation: () => ({ defaults: input.installationTimeoutMs === undefined ? {} : { timeoutMs: input.installationTimeoutMs } }) };
+  return resolveSettings(domain, {
+    ...(input.instance ? { account: { values: input.instance, valid: true, ...(input.instanceKey ? { via: `instance:${input.instanceKey}` } : {}) } } : {}),
+    ...(input.agent ? { agent: { values: input.agent, valid: true, baseline: [] } } : {}),
+  });
+}
 
 /** built-in ← instance ← agent; absent fields never erase a lower level. */
 export function mergeInferenceOptions(...layers: (InferenceOptions | null | undefined)[]): ResolvedInferenceOptions {

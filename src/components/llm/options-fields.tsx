@@ -2,6 +2,7 @@
 import { useId } from "react";
 import { Input } from "@/components/ui/input";
 import { BUILTIN_INFERENCE_OPTIONS, type InferenceOptions, type ResolvedInferenceOptions } from "@/lib/llm/types";
+import type { Effective } from "@/lib/config/types";
 
 type Key = keyof InferenceOptions;
 /** Timeout is edited in seconds, stored in milliseconds. */
@@ -16,8 +17,8 @@ const FIELDS: { key: Key; label: string; hint: string; min: number; max: number;
  * Advanced inference parameters, folded by default. An empty field inherits: its placeholder
  * shows the inherited value (`inherited`), so nothing is hidden and nothing is forced.
  */
-export function OptionsFields({ value, onChange, inherited = BUILTIN_INFERENCE_OPTIONS, inheritedFrom = "valeurs par défaut", disabled }: {
-  value: InferenceOptions; onChange: (value: InferenceOptions) => void; inherited?: ResolvedInferenceOptions; inheritedFrom?: string; disabled?: boolean;
+export function OptionsFields({ value, onChange, inherited = BUILTIN_INFERENCE_OPTIONS, inheritedFrom = "valeurs par défaut", disabled, details }: {
+  value: InferenceOptions; onChange: (value: InferenceOptions) => void; inherited?: ResolvedInferenceOptions; inheritedFrom?: string; disabled?: boolean; details?: Effective<ResolvedInferenceOptions>;
 }) {
   const base = useId();
   const overridden = Object.values(value).filter(item => item !== undefined).length;
@@ -40,7 +41,7 @@ export function OptionsFields({ value, onChange, inherited = BUILTIN_INFERENCE_O
         const current = value[field.key];
         const fallback = inherited[field.key];
         return <div key={field.key} className="grid gap-1">
-          <label htmlFor={id} className="text-xs font-medium">{field.label}</label>
+          <label htmlFor={id} className="text-xs font-medium">{field.label}{details && <span className="ml-2 font-normal text-muted-foreground">({{ native: "Natif", installation: "Installation", account: "Compte", agent: "Agent" }[details.fields[field.key].origin]})</span>}</label>
           <Input id={id} type="number" inputMode="decimal" min={field.min} max={field.max} step={field.step} disabled={disabled}
             value={current === undefined ? "" : String(current / field.scale)}
             placeholder={fallback === null ? "modèle" : `hérité : ${fallback / field.scale}`}
