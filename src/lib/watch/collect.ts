@@ -49,7 +49,7 @@ export const runningAgents = (agents: WatchAgent[]) => agents.filter(agent => ag
 const agentTopics = (agent: WatchAgent) => [agent.primaryTopicId, ...agent.secondaryTopicIds];
 
 /** Collection jobs for due pending or approved sources used by at least one running agent of their owner. */
-export function planCollection(db: Database.Database, queue: JobQueue, sources: Source[], agents: WatchAgent[], now: number) {
+export function planCollection(db: Database.Database, queue: JobQueue, sources: Source[], agents: WatchAgent[], now: number, priority = 0) {
   migrateWatchCollection(db);
   const topicsByOwner = new Map<string, Set<string>>();
   for (const agent of runningAgents(agents)) {
@@ -62,7 +62,10 @@ export function planCollection(db: Database.Database, queue: JobQueue, sources: 
     if (!isCollectable(source) || !source.topicIds.some(topic => topicsByOwner.get(source.owner)?.has(topic))) continue;
     const due = sourceState(db, source.id)?.next_fetch_at ?? 0;
     if (due > now) continue;
-    if (queue.enqueue({ kind: "collect-source", key: `collect-source:${source.id}:${due}`, payload: { sourceId: source.id, owner: source.owner }, runAfter: now, maxAttempts: 3 }).created) planned++;
+    // A manual request and a scheduled cycle can refer to the same source. A single
+    // pending/running request is shared; do not fetch again before the source is due.
+    if (db.prepare("SELECT 1 FROM watch_job WHERE kind = 'collect-source' AND state IN ('pending','running') AND json_extract(payload, '$.sourceId') = ?").get(source.id)) continue;
+    if (queue.enqueue({ kind: "collect-source", key: `collect-source:${source.id}:${due}`, payload: { sourceId: source.id, owner: source.owner }, runAfter: now, maxAttempts: 3, priority }).created) planned++;
   }
   return planned;
 }

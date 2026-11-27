@@ -335,6 +335,7 @@ test("collector: pending and approved sources, never denied ones, conditional re
   assert.deepEqual((db.prepare("SELECT outcome FROM watch_fetch_log WHERE source_id = ? ORDER BY id DESC LIMIT 1").get(a.id) as { outcome: string }).outcome, "not-modified", "ETag survives the restart");
   // robots.txt refusal is logged and retried after a day.
   const r = await approve(sources, "alice", { url: `${server.base("news-r.test")}/rss`, publisher: "Robots", topicIds: [topicId] });
+  clock += 15 * MIN; // The new source is picked up by the agent's next collection cycle.
   await run();
   assert.equal(server.count("news-r.test /rss"), 0);
   assert.deepEqual([sourceState(db, r.id)!.last_outcome, sourceState(db, r.id)!.next_fetch_at - clock], ["robots", 86_400_000]);

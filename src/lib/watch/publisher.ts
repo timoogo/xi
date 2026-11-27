@@ -484,6 +484,7 @@ export function createPublisher({ db, accounts, sources, publications, settings,
     const { agentId } = job.payload as { agentId: string };
     const agent = (await accounts.watchAgents()).find(item => item.id === agentId);
     if (!agent || !runningAgents([agent]).length) return { status: "done", result: { outcome: "skipped", reason: "not-running" } };
+    if ((agent.autonomy && !agent.autonomy.ok) || (agent.autonomy?.values.level ?? "autonomous") !== "autonomous") return { status: "done", result: { outcome: "skipped", reason: "Bilan hebdomadaire réservé à l’autonomie éditoriale." } };
     if (agent.watch.policy.weeklyReview === false) return { status: "done", result: { outcome: "skipped", reason: "Bilan hebdomadaire désactivé pour ce ΞAgent." } };
     if (!localSunday(agent, now()) || !publishOpen(agent, now())) return { status: "done", result: { outcome: "skipped", reason: GATE_REASONS["not-weekly-window"] } };
     await publications.ensureIndexed();

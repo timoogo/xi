@@ -38,6 +38,8 @@ async function fixture(t: test.TestContext) {
   const proposed = await accounts.propose("alice", run.topicId);
   const ready = await accounts.resume("alice", proposed.id);
   await accounts.confirm("alice", ready.id, ready.draft, true);
+  const { autonomyDomain } = await import("../src/lib/xiagents/autonomy");
+  await accounts.patchAgentConfig("alice", ready.accountId, autonomyDomain, { revision: null, set: { level: "autonomous" } });
   return { root, dbPath, db, vault, accounts, publications, sources: createSourceStore({ vault, topics }), topicId: run.topicId, agentId: ready.accountId };
 }
 

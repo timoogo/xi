@@ -10,7 +10,8 @@ import { DIFFUSION_KIND, SYSTEM_TASK_KIND } from "./orchestrator";
 import { activeGrants, admit, catchUp, classifyError, drainLimits, finishRun, globalRetentionDays, INFERENCE_KINDS, jobAgent, jobTrigger, OUTAGE_MS, purgeRuns, startRun, type Admission } from "./orchestrator";
 import { agentSchedule, publishOpen, watchOpen } from "../xiagents/schedule";
 export { PRIORITY };
-import { collectHandler, discoverHandler, planCollection, planDiscovery } from "./collect";
+import { collectHandler, discoverHandler, planDiscovery } from "./collect";
+import { planAgentCycles } from "./cycles";
 import { draftHandler, planDrafting } from "./drafting";
 import { evaluateHandler, planEvaluation, purgeCandidates } from "./evaluate";
 import type { BindLLM } from "./llm-binding";
@@ -237,7 +238,7 @@ export async function tick({ db, accounts, sources, handlers, enrichment, review
   }
   const grants = activeGrants(db, clock());
   const watching = running().filter(agent => grants.has(agent.id) || watchOpen(agent, clock()));
-  const lightly = running().filter(agent => !watching.includes(agent) && agentSchedule(agent).majorEvents.enabled);
+  const lightly = running().filter(agent => !watching.includes(agent) && agentSchedule(agent).majorEvents.enabled && (!agent.autonomy || (agent.autonomy.ok && agent.autonomy.values.level !== "manual" && agent.autonomy.values.evaluationStrategy !== "manual")));
 
   let planned = 0;
   const diffusion = !!handlers[DIFFUSION_KIND];
@@ -246,10 +247,9 @@ export async function tick({ db, accounts, sources, handlers, enrichment, review
       if (handlers[job.kind] && queue.enqueue({ kind: job.kind, key: job.key, payload: job.payload, runAfter: job.runAfter.getTime(), maxAttempts: 3 }).created) planned++;
     }
   }
-  if (sources && handlers["collect-source"]) planned += planCollection(db, queue, await sources.collectable(), [...watching, ...lightly], clock());
+  if (sources || handlers["evaluate-story"]) planned += planAgentCycles(db, queue, sources ? await sources.collectable() : [], watching, lightly, canEvaluate, clock(), { collect: true, fetch: !!sources && !!handlers["collect-source"], evaluate: !!handlers["evaluate-story"], grants, env: process.env });
   if (handlers["discover-sources"]) planned += planDiscovery(queue, watching, clock());
   if (handlers["evaluate-story"]) {
-    planned += planEvaluation(db, queue, watching, canEvaluate, clock(), { grants });
     planned += planEvaluation(db, queue, lightly, canEvaluate, clock(), { major: true });
   }
   if (handlers["draft-candidate"]) {

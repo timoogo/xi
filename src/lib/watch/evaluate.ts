@@ -325,21 +325,22 @@ export const MAJOR_SIGNAL = { recentMs: 6 * HOUR, minIndependent: 2, perHour: 3 
 
 /** Evaluation jobs for recent stories of each running agent's topics: new ones, and held or accepted ones that grew. */
 export function planEvaluation(db: Database.Database, queue: JobQueue, agents: WatchAgent[], ready: (agent: WatchAgent) => boolean, now: number,
-  { major = false, grants }: { major?: boolean; grants?: Map<string, { kind: "catch-up" | "manual" }> } = {}) {
+  { major = false, grants, watermark, limit, manual = false }: { major?: boolean; grants?: Map<string, { kind: "catch-up" | "manual" }>; watermark?: number; limit?: number; manual?: boolean } = {}) {
   migrateWatchCandidates(db);
   let planned = 0;
   for (const agent of runningAgents(agents).filter(ready)) {
     const topics = new Set([agent.primaryTopicId, ...agent.secondaryTopicIds]);
-    let budget = major ? MAJOR_SIGNAL.perHour - (db.prepare("SELECT count(*) AS n FROM watch_job WHERE kind = 'evaluate-story' AND json_extract(payload, '$.agentId') = ? AND json_extract(payload, '$.trigger') = 'major-event' AND created_at > ?").get(agent.id, now - HOUR) as { n: number }).n : Infinity;
+    let budget = major ? MAJOR_SIGNAL.perHour - (db.prepare("SELECT count(*) AS n FROM watch_job WHERE kind = 'evaluate-story' AND json_extract(payload, '$.agentId') = ? AND json_extract(payload, '$.trigger') = 'major-event' AND created_at > ?").get(agent.id, now - HOUR) as { n: number }).n : limit ?? Infinity;
     const stories = db.prepare<[string, number, number], { id: string; item_count: number; topic_ids: string }>("SELECT id, item_count, topic_ids FROM watch_story WHERE owner = ? AND last_seen_at >= ? AND independent_count >= ? ORDER BY independent_count DESC, last_seen_at DESC")
       .all(agent.owner, now - (major ? MAJOR_SIGNAL.recentMs : RECENT_MS), major ? MAJOR_SIGNAL.minIndependent : 0);
-    const trigger = major ? "major-event" : grants?.get(agent.id)?.kind;
+    const trigger = major ? "major-event" : manual ? "manual" : grants?.get(agent.id)?.kind;
     for (const story of stories) {
       if (budget <= 0) break;
       if (!(JSON.parse(story.topic_ids) as string[]).some(topic => topics.has(topic))) continue;
+      if (watermark !== undefined && !db.prepare("SELECT 1 FROM watch_item i JOIN xiagent_item_order o ON o.item_id=i.id WHERE i.owner = ? AND i.story_id = ? AND o.seq <= ? LIMIT 1").get(agent.owner, story.id, watermark)) continue;
       const existing = db.prepare<[string, string], { story_version: number; status: string }>("SELECT story_version, status FROM watch_candidate WHERE agent_id = ? AND story_id = ?").get(agent.id, story.id);
       if (existing && (existing.story_version === story.item_count || !["held", "accepted", "evaluating"].includes(existing.status))) continue;
-      if (queue.enqueue({ kind: "evaluate-story", key: `evaluate-story:${agent.id}:${story.id}:${story.item_count}`, payload: { agentId: agent.id, storyId: story.id, version: story.item_count, ...(trigger ? { trigger } : {}) }, runAfter: now, maxAttempts: 3, priority: major ? PRIORITY.major : PRIORITY.ordinary }).created) { planned++; budget--; }
+      if (queue.enqueue({ kind: "evaluate-story", key: `evaluate-story:${agent.id}:${story.id}:${story.item_count}`, payload: { agentId: agent.id, storyId: story.id, version: story.item_count, ...(trigger ? { trigger } : {}) }, runAfter: now, maxAttempts: 3, priority: major ? PRIORITY.major : manual ? PRIORITY.manual : PRIORITY.ordinary }).created) { planned++; budget--; }
     }
   }
   return planned;

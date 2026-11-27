@@ -514,6 +514,7 @@ test("pipeline: relevance, verification, holds, duplicates, developments, contin
   assert.match(merged[0].reason, /fusionnées/);
   const water = db.prepare("SELECT item_count FROM watch_story WHERE id = ?").get(merged[0].related_story_id) as { item_count: number };
   assert.equal(water.item_count, 2);
+  clock += 10 * MIN; // A merged story is picked up by the next evaluation cycle.
   await run();
   const waterCandidate = db.prepare("SELECT status FROM watch_candidate WHERE agent_id = ? AND story_id = ?").get(alpha, merged[0].related_story_id) as { status: string };
   assert.equal(waterCandidate.status, "accepted");
@@ -533,6 +534,7 @@ test("pipeline: relevance, verification, holds, duplicates, developments, contin
   assert.match(duplicate.reason, /Déjà traité/);
   // A held single-voice story is re-evaluated when an independent source confirms it.
   add(gazette, [{ title: "Lyon : 30 millions d'euros pour le vélo", summary: "La ville de Lyon investira 30 millions d'euros dans un nouveau plan vélo, a annoncé le maire mardi." }]);
+  clock += 15 * MIN;
   await run();
   const confirmed = candidate(alpha, "plan vélo");
   assert.equal(confirmed.status, "accepted");
@@ -588,7 +590,7 @@ test("pipeline: unavailable server keeps the job and the completed stages; inval
   // Invalid replies: retried with backoff, then held with an explicit reason.
   recordEntries(db, { owner: "alice", source: { ...a, ownerGroup: null }, entries: [{ url: "https://a.example/2", guid: null, title: "Le Sénat rejette une motion de censure", summary: "La motion de censure a été rejetée par le Sénat jeudi soir.", publishedAt: null, author: null, credits: [], links: [] }], now: clock });
   garbage = true;
-  for (let i = 0; i < 4; i++) { await run(); clock += 5 * MIN; }
+  for (let i = 0; i < 8; i++) { await run(); clock += 5 * MIN; }
   const failed = db.prepare("SELECT c.status, c.reason FROM watch_candidate c JOIN watch_story s ON s.id = c.story_id WHERE s.title LIKE '%censure%'").get() as { status: string; reason: string };
   assert.deepEqual([failed.status, /non conforme/.test(failed.reason)], ["held", true]);
   assert.equal(model.calls.filter(call => call.story.includes("censure")).length, 6, "three attempts, two tries each");

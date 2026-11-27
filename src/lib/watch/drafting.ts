@@ -122,8 +122,11 @@ export function planDrafting(db: Database.Database, queue: JobQueue, agents: Wat
   migrateWatchCandidates(db);
   let planned = 0;
   for (const agent of runningAgents(agents).filter(ready)) {
-    const rows = db.prepare<[string], { story_id: string; story_version: number; lane: string }>(`SELECT story_id, story_version, lane FROM watch_candidate WHERE agent_id = ? AND status = 'accepted' AND lane IN (${major ? "'immediate'" : "'night', 'immediate'"})`).all(agent.id);
-    for (const row of rows) if (!tooOld(db, agent.owner, row.story_id, row.lane, now) && queue.enqueue({ kind: "draft-candidate", key: `draft-candidate:${agent.id}:${row.story_id}:${row.story_version}`, payload: { agentId: agent.id, storyId: row.story_id, version: row.story_version, ...(major ? { trigger: "major-event" } : {}) }, runAfter: now, maxAttempts: 3, priority: major ? PRIORITY.major : PRIORITY.ordinary }).created) planned++;
+    if (agent.autonomy && !agent.autonomy.ok) continue;
+    const level = agent.autonomy?.values.level ?? "autonomous";
+    if (level === "manual") continue;
+    const rows = db.prepare<[string], { story_id: string; story_version: number; lane: string; importance: number | null }>(`SELECT story_id, story_version, lane, importance FROM watch_candidate WHERE agent_id = ? AND status = 'accepted' AND lane IN (${major ? "'immediate'" : "'night', 'immediate'"})`).all(agent.id);
+    for (const row of rows) if ((level === "autonomous" || row.lane === "immediate" || (row.importance ?? 0) >= agent.watch.policy.alertThreshold) && !tooOld(db, agent.owner, row.story_id, row.lane, now) && queue.enqueue({ kind: "draft-candidate", key: `draft-candidate:${agent.id}:${row.story_id}:${row.story_version}`, payload: { agentId: agent.id, storyId: row.story_id, version: row.story_version, ...(major ? { trigger: "major-event" } : {}) }, runAfter: now, maxAttempts: 3, priority: major ? PRIORITY.major : PRIORITY.ordinary }).created) planned++;
   }
   return planned;
 }

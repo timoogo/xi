@@ -97,6 +97,8 @@ async function world(t: test.TestContext) {
   const ready = await accounts.resume("alice", proposed.id);
   await accounts.confirm("alice", ready.id, { ...ready.draft!, modelRef: "modele-local" }, true);
   const agentId = ready.accountId;
+  const { autonomyDomain } = await import("../src/lib/xiagents/autonomy");
+  await accounts.patchAgentConfig("alice", agentId, autonomyDomain, { revision: null, set: { level: "autonomous" } });
   await accounts.setWatchPolicy("alice", agentId, { revision: null, policy: { ...DEFAULT_WATCH_POLICY, enabled: true } });
   migrateWatchCandidates(db);
   const clock = Date.parse("2026-01-15T12:00:00Z");
