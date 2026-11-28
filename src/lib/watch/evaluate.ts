@@ -11,6 +11,12 @@ import { askJson, InferenceConfigError, InferenceOutputError, InferenceUnavailab
 import { bindSafely, describeLLM, type BindLLM } from "./llm-binding";
 import type { InferenceStage } from "./stages";
 import { PRIORITY, type JobQueue } from "./jobs";
+import { itemEnrichments, targetPending } from "./enrichment/store";
+import { enrichmentDomain } from "../xiagents/enrichment-config";
+import { resolveSettings } from "../config/resolver";
+import { accountConfig } from "../config/account-store";
+import { usableText } from "./usable";
+import type { EnrichmentSettings } from "../xiagents/enrichment-config";
 import { publicationGate } from "./schedule";
 import { isOfficialUrl, type SourceStore } from "./sources";
 import { EVENT_THRESHOLD, eventSimilarity, mergeStories, migrateWatchItems, signature, tokens } from "./stories";
@@ -24,9 +30,10 @@ import type { Handler } from "./worker";
  * stored before the next one: an unavailable server resumes where it stopped. Nothing is written
  * or published here.
  */
-export const PROMPT_VERSION = "veille-3.3";
+export const PROMPT_VERSION = "veille-3.4";
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
+const MINUTE = 60_000;
 const RECENT_MS = 72 * HOUR;
 const RELEVANCE_MIN = 0.5;
 
@@ -121,11 +128,11 @@ const SYSTEM = "Tu es l’assistant de veille factuelle d’un ΞAgent de Ξ. Le
  * `text` is the article body without metadata lines: the only quotable text. The title is shown, never quotable.
  * `trust`: the source's trust for the agent and the retained topic (trust.ts); a denied article is never evidence.
  */
-export type EvidenceSource = { label: string; itemId: string; publisher: string; lineage: number; official: boolean; trust: Trust; url: string; title: string; text: string };
+export type EvidenceSource = { label: string; itemId: string; publisher: string; lineage: number; official: boolean; trust: Trust; url: string; title: string; text: string; feedText?: string; enrichedText?: string; enrichedOrigin?: { provider: string; targetKind: string; targetKey: string; recordId: string; sourceUrl: string; retrievedAt: number } };
 export const CLAIM_STATUSES = ["corroborated", "primary", "single-source", "pending-trust", "qualified", "contradicted", "unsupported"] as const;
 export type VerifiedClaim = {
   text: string; kind: Extraction["claims"][number]["kind"]; attribution: string | null; status: (typeof CLAIM_STATUSES)[number]; reason: string;
-  evidence: { itemId: string; label: string; publisher: string; quote: string; lineage: number; official: boolean; trust: Trust; url: string }[]; rejectedQuotes: number; independent: number;
+  evidence: { itemId: string; label: string; publisher: string; quote: string; lineage: number; official: boolean; trust: Trust; url: string; provenance?: unknown }[]; rejectedQuotes: number; independent: number;
 };
 
 /** Only typography and spacing are normalized: a quote must otherwise appear as is. */
@@ -164,7 +171,17 @@ function checkClaim(claim: Extraction["claims"][number], byLabel: Map<string, Ev
     const quote = normalizeQuote(proof.quote);
     if (!source || quote.length < 12 || quote.split(" ").length < 3 || !normalizeQuote(source.text).includes(quote)) { rejectedQuotes++; continue; }
     if (source.trust === "denied") { rejectedQuotes++; denied++; continue; }
-    if (!evidence.some(entry => entry.itemId === source.itemId && entry.quote === quote)) evidence.push({ itemId: source.itemId, label: source.label, publisher: source.publisher, quote, lineage: source.lineage, official: source.official, trust: source.trust, url: source.url });
+    if (!evidence.some(entry => entry.itemId === source.itemId && entry.quote === quote)) {
+      const enrichedQuote = source.enrichedText && normalizeQuote(source.enrichedText).includes(quote);
+      const provenance = enrichedQuote && source.enrichedOrigin ? {
+        nature: source.enrichedOrigin.provider === "page" ? "primary" : "registry",
+        contributor: { type: "system", component: `enrichment:${source.enrichedOrigin.provider}` },
+        provider: source.enrichedOrigin.provider, url: source.enrichedOrigin.sourceUrl,
+        retrievedAt: new Date(source.enrichedOrigin.retrievedAt).toISOString(), contentKind: "abstract",
+        target: { kind: source.enrichedOrigin.targetKind, key: source.enrichedOrigin.targetKey }, recordId: source.enrichedOrigin.recordId,
+      } : undefined;
+      evidence.push({ itemId: source.itemId, label: source.label, publisher: source.publisher, quote, lineage: source.lineage, official: source.official, trust: source.trust, url: source.url, ...(provenance ? { provenance } : {}) });
+    }
   }
   const independent = new Set(evidence.map(entry => entry.lineage)).size;
   const quoted = new Set(numbersIn(evidence.map(entry => entry.quote).join(" ")));
@@ -278,6 +295,7 @@ type CandidateRow = {
 };
 type StageData = {
   title?: string;
+  contentGate?: { code: string; checkedAt: number };
   relevance?: z.infer<typeof relevanceSchema> & { topicId: string | null };
   merge?: { checked: string[]; into: string | null; justification: string | null };
   novelty?: z.infer<typeof noveltySchema> & { relatedPublicationId: string | null; relatedStoryId: string | null };
@@ -465,16 +483,33 @@ export function evaluateHandler({ db, accounts, topics, publications, sources, l
 
     try {
       const trust = await trustResolver(db, sources, agent.owner);
+      let enrichment: EnrichmentSettings = { strategy: "never", providers: { page: true, crossref: true, europepmc: true } };
+      try {
+        const layer = await accounts.agentConfig(agent.owner, agent.id, enrichmentDomain);
+        const resolvedEnrichment = resolveSettings(enrichmentDomain, { env: process.env, account: accountConfig(db, agent.owner, enrichmentDomain), agent: layer });
+        if (resolvedEnrichment.ok) enrichment = resolvedEnrichment.values;
+      } catch { /* Invalid enrichment settings fail closed; feed evaluation remains available. */ }
       const items = db.prepare<[string], ItemRow>("SELECT id, title, summary, author, publisher, lineage, source_id, url, published_at, fetched_at FROM watch_item WHERE story_id = ? ORDER BY lineage, coalesce(published_at, fetched_at)").all(storyId);
       const carriers = itemCarriers(db, items.map(item => item.id));
       // Denied articles are never shown: before the topic is retained, global and agent decisions apply; then the retained topic's too.
       const evidenceFor = (topicId: string | null): EvidenceSource[] => pick(items.map(item => ({ ...item, trust: trust.item(carriers.get(item.id) ?? [item.source_id], agentId, topicId) })).filter(item => item.trust !== "denied"))
         .map((item, i) => {
           const url = trust.catalog.get(item.source_id)?.url;
+          const feedText = articleBody(clip(item.summary, 1_500), item.author);
+          const enriched = enrichment.strategy === "never" ? null : itemEnrichments(db, item.id)
+            .filter(record => record.status === "done" && enrichment.providers[record.provider] !== false)
+            .flatMap(record => record.fields.filter(field => (field.name === "abstract" || field.name === "description") && usableText(item.title, field.value).usable)
+              .map(field => ({ text: field.value.slice(0, 1_500), origin: { provider: record.provider, targetKind: record.target.kind, targetKey: record.target.key, recordId: record.id, sourceUrl: record.sourceUrl ?? item.url, retrievedAt: record.retrievedAt ?? now() } }))) [0] ?? null;
+          const feedUsable = usableText(item.title, feedText).usable;
+          const useEnriched = !!enriched && (enrichment.strategy === "always" || !feedUsable);
+          const text = useEnriched
+            ? `${enrichment.strategy === "always" && feedText ? `Texte du flux :\n${feedText}\n\n` : ""}Résumé — ${enriched.origin.provider} (${enriched.origin.provider === "page" ? "source primaire" : "registre"}) :\n${enriched.text}`
+            : feedText;
           return {
             label: `I${i + 1}`, itemId: item.id, publisher: item.publisher, lineage: item.lineage, url: item.url, trust: item.trust,
             official: isOfficialUrl(item.url) || (!!url && isOfficialUrl(url)),
-            title: item.title, text: articleBody(clip(item.summary, 1_500), item.author),
+            title: item.title, text, feedText: useEnriched && enrichment.strategy === "always" ? feedText : text,
+            ...(useEnriched ? { enrichedText: enriched!.text, enrichedOrigin: enriched!.origin } : {}),
           };
         });
       const describeSources = (list: EvidenceSource[]) => list.map(({ itemId, publisher, url, lineage, official, trust }) => ({ itemId, publisher, url, lineage, official, trust }));
@@ -482,12 +517,23 @@ export function evaluateHandler({ db, accounts, topics, publications, sources, l
       const screening = evidenceFor(null);
       stages.sources = describeSources(screening);
       if (!screening.length) return finish("held", "Aucune source utilisable : toutes les sources de cette actualité sont refusées pour ce ΞAgent.");
+      const usableScreening = screening.filter(source => usableText(source.title, source.text).usable);
+      const mustAwaitEnrichment = enrichment.strategy === "always";
+      if (!usableScreening.length || mustAwaitEnrichment && targetPending(db, items.map(item => item.id))) {
+        const elapsed = now() - story.first_seen_at;
+        if (targetPending(db, items.map(item => item.id)) && elapsed < 30 * MINUTE) {
+          const itemIds = items.map(item => item.id);
+          return { status: "wait", until: new Date(now() + 60_000), reason: "En attente du contenu enrichi.", ready: () => !targetPending(db, itemIds) };
+        }
+        stages.contentGate = { code: usableScreening.length ? "enrichment-timeout" : "too-short", checkedAt: now() };
+        return finish("held", "Aucun contenu exploitable : aucun résumé de flux ou enrichi ne satisfait les seuils de contenu.");
+      }
 
       // 1. Relevance to the agent's scope; one topic only.
       const catalog = await topics.list();
       const agentTopics = [agent.primaryTopicId, ...agent.secondaryTopicIds].map(id => catalog.find(topic => topic.id === id)).filter(topic => !!topic);
       if (!stages.relevance) {
-        const answer = await ask("relevance", `${agent.profile?.perimeter ? `Périmètre éditorial défini par le propriétaire : ${agent.profile.perimeter}\n\n` : ""}Périmètre du ΞAgent (un topic par ligne) :\n${agentTopics.map((topic, i) => `[T${i + 1}] ${topic.tag} — ${topic.name} : ${topic.scope}`).join("\n")}\n\nActualité :\n${render(screening)}\n\nÉvalue l’adéquation de cette actualité au périmètre (pas sa popularité). Choisis au plus UN topic, celui qui correspond le mieux ; signale les aspects hors périmètre.\nFormat : {"relevant": booléen, "score": nombre de 0 à 1, "topic": "T1" ou null, "justification": "…", "outOfScope": ["…"]}`, relevanceSchema);
+        const answer = await ask("relevance", `${agent.profile?.perimeter ? `Périmètre éditorial défini par le propriétaire : ${agent.profile.perimeter}\n\n` : ""}Périmètre du ΞAgent (un topic par ligne) :\n${agentTopics.map((topic, i) => `[T${i + 1}] ${topic.tag} — ${topic.name} : ${topic.scope}`).join("\n")}\n\nActualité :\n${render(usableScreening)}\n\nÉvalue l’adéquation de cette actualité au périmètre (pas sa popularité). Choisis au plus UN topic, celui qui correspond le mieux ; signale les aspects hors périmètre.\nFormat : {"relevant": booléen, "score": nombre de 0 à 1, "topic": "T1" ou null, "justification": "…", "outOfScope": ["…"]}`, relevanceSchema);
         const index = answer.topic && /^T\d+$/.test(answer.topic) ? Number(answer.topic.slice(1)) - 1 : -1;
         stages.relevance = { ...answer, topicId: agentTopics[index]?.id ?? null };
         save("merge", { relevance: answer.score, topic_id: stages.relevance.topicId });
@@ -561,17 +607,19 @@ export function evaluateHandler({ db, accounts, topics, publications, sources, l
       const evidence = evidenceFor(relevance.topicId);
       stages.sources = describeSources(evidence);
       if (!evidence.length) return finish("held", "Aucune source utilisable pour le topic retenu : toutes y sont refusées.");
+      const usableEvidence = evidence.filter(source => usableText(source.title, source.text).usable);
+      if (!usableEvidence.length) return finish("held", "Aucun contenu exploitable dans les sources approuvées du topic retenu.");
       // Older candidates have no `extractedFrom`: their extraction was asked on the articles last shown.
       const basis = stages.extractedFrom ?? previousSources;
-      if (stages.extraction && basis?.join(" ") !== evidence.map(source => source.itemId).join(" ")) {
+      if (stages.extraction && basis?.join(" ") !== usableEvidence.map(source => source.itemId).join(" ")) {
         delete stages.extraction; delete stages.contradictions; delete stages.verification; delete stages.importance;
-      } else if (stages.extraction) stages.extractedFrom ??= evidence.map(source => source.itemId);
+      } else if (stages.extraction) stages.extractedFrom ??= usableEvidence.map(source => source.itemId);
       if (!stages.extraction) {
-        stages.extraction = await ask("extraction", `Sources (chaque texte est identifié par [In]) :\n${render(evidence)}\n\nExtrais au plus 12 affirmations atomiques (une information chacune), sans rien ajouter aux textes, uniquement depuis les lignes « Texte ». Le titre, l’auteur, la signature, les crédits photo, les dates de publication et autres métadonnées ne sont jamais des affirmations.\n- "kind" : "fact" (fait rapporté), "attributed" (déclaration d’une personne ou d’une institution), "hypothesis" (prévision, conditionnel, hypothèse), "interpretation" (analyse, opinion, jugement).\n- "attribution" : qui parle ou agit, pour une déclaration ou pour un acte d’une institution ; sinon null.\n- Texte d’une « publication officielle de l’institution » : ce qu’elle annonce ou fait elle-même est "attributed", avec pour "attribution" le nom de cette institution (ex. : "NASA") ; une déclaration d’une autre personne citée dans ce texte reste attribuée à cette personne.\n- "evidence" : [{"item": "In", "quote": "citation copiée mot pour mot du texte In"}].\nContradictions (indices à partir de 0) : signale seulement deux affirmations factuelles qui ne peuvent pas être vraies en même temps (ex. : « 20 % de grévistes » et « 60 % de grévistes » pour le même décompte). Ne sont PAS des contradictions : deux affirmations qui disent la même chose (redondance), une reformulation, des aspects différents compatibles, une affirmation non étayée ou une absence de preuve. Pour chaque paire : "positions" = ce que chaque affirmation dit du point en litige, "explanation" = pourquoi elles s’excluent, puis "relation" : "incompatible" (contradiction réelle), "compatible", "redundant", "rephrasing" ou "unsupported". Sans contradiction réelle : "contradictions": [].\nÉvalue l’impact réel (conséquences, personnes concernées, portée institutionnelle), pas la couverture médiatique.\nFormat : {"claims": [{"text": "…", "kind": "fact", "attribution": null, "evidence": [{"item": "I1", "quote": "…"}]}], "contradictions": [{"claims": [0, 2], "positions": ["…", "…"], "explanation": "…", "relation": "incompatible"}], "impact": {"score": 0.5, "reasons": ["…"]}}`, extractionSchema);
-        stages.extractedFrom = evidence.map(source => source.itemId);
+        stages.extraction = await ask("extraction", `Sources (chaque texte est identifié par [In]) :\n${render(usableEvidence)}\n\nExtrais au plus 12 affirmations atomiques (une information chacune), sans rien ajouter aux textes, uniquement depuis les lignes « Texte ». Le titre, l’auteur, la signature, les crédits photo, les dates de publication et autres métadonnées ne sont jamais des affirmations.\n- "kind" : "fact" (fait rapporté), "attributed" (déclaration d’une personne ou d’une institution), "hypothesis" (prévision, conditionnel, hypothèse), "interpretation" (analyse, opinion, jugement).\n- "attribution" : qui parle ou agit, pour une déclaration ou pour un acte d’une institution ; sinon null.\n- Texte d’une « publication officielle de l’institution » : ce qu’elle annonce ou fait elle-même est "attributed", avec pour "attribution" le nom de cette institution (ex. : "NASA") ; une déclaration d’une autre personne citée dans ce texte reste attribuée à cette personne.\n- "evidence" : [{"item": "In", "quote": "citation copiée mot pour mot du texte In"}].\nContradictions (indices à partir de 0) : signale seulement deux affirmations factuelles qui ne peuvent pas être vraies en même temps (ex. : « 20 % de grévistes » et « 60 % de grévistes » pour le même décompte). Ne sont PAS des contradictions : deux affirmations qui disent la même chose (redondance), une reformulation, des aspects différents compatibles, une affirmation non étayée ou une absence de preuve. Pour chaque paire : "positions" = ce que chaque affirmation dit du point en litige, "explanation" = pourquoi elles s’excluent, puis "relation" : "incompatible" (contradiction réelle), "compatible", "redundant", "rephrasing" ou "unsupported". Sans contradiction réelle : "contradictions": [].\nÉvalue l’impact réel (conséquences, personnes concernées, portée institutionnelle), pas la couverture médiatique.\nFormat : {"claims": [{"text": "…", "kind": "fact", "attribution": null, "evidence": [{"item": "I1", "quote": "…"}]}], "contradictions": [{"claims": [0, 2], "positions": ["…", "…"], "explanation": "…", "relation": "incompatible"}], "impact": {"score": 0.5, "reasons": ["…"]}}`, extractionSchema);
+        stages.extractedFrom = usableEvidence.map(source => source.itemId);
         save("verification");
       }
-      const { claims, contradictions } = verifyClaims(stages.extraction, evidence);
+      const { claims, contradictions } = verifyClaims(stages.extraction, usableEvidence);
       stages.contradictions = contradictions;
       stages.verification = verificationOutcome(claims);
       db.transaction(() => {

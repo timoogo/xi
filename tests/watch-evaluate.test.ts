@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import http from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -25,6 +25,10 @@ import { bindTo } from "./helpers/llm";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
+const completeSummary = (summary: string) => {
+  const fingerprint = createHash("sha1").update(summary).digest("hex");
+  return `${summary} ${Array.from({ length: 6 }, (_, index) => `dossier ${fingerprint} repère ${index}`).join(" ")}`;
+};
 
 async function mockServer(t: test.TestContext, handler: (path: string, body: Record<string, unknown>, res: http.ServerResponse) => void) {
   const requests: { path: string; body: Record<string, unknown> }[] = [];
@@ -107,7 +111,7 @@ test("pipeline: an extraction cut by the generation limit is a failure, never a 
   const agentId = await w.agent("alice", politiks);
   const a = await w.approved("alice", "https://a.example/rss", "Source A", [politiks]);
   let clock = Date.parse("2026-01-15T12:00:00Z");
-  recordEntries(db, { owner: "alice", source: { ...a, ownerGroup: null }, entries: [{ url: "https://a.example/1", guid: null, title: "Le gouvernement présente son budget", summary: "Le gouvernement a présenté mercredi le projet de budget pour 2027.", publishedAt: null, author: null, credits: [], links: [] }], now: clock });
+  recordEntries(db, { owner: "alice", source: { ...a, ownerGroup: null }, entries: [{ url: "https://a.example/1", guid: null, title: "Le gouvernement présente son budget", summary: completeSummary("Le gouvernement a présenté mercredi le projet de budget pour 2027."), publishedAt: null, author: null, credits: [], links: [] }], now: clock });
   const model = fakeModel(stage => {
     if (stage === "relevance") return { relevant: true, score: 0.8, topic: "T1", justification: "Budget de l’État.", outOfScope: [] };
     throw new InferenceOutputError("Réponse incomplète : la génération s’est arrêtée (limite de 2048 tokens atteinte) avant la fin de l’objet JSON.", "truncated");
@@ -247,6 +251,22 @@ test("metadata: titles, bylines and credits are never quotable", () => {
   assert.deepEqual(claims.map(c => c.status), ["unsupported", "unsupported", "single-source"]);
 });
 
+test("content gate holds a short feed summary before any local inference", { timeout: 30_000 }, async t => {
+  const w = await world(t);
+  const { db, accounts, sources, politiks } = w;
+  const agentId = await w.agent("alice", politiks);
+  const source = await w.approved("alice", "https://short.example/rss", "Short Source", [politiks]);
+  const clock = Date.parse("2026-01-15T12:00:00Z");
+  recordEntries(db, { owner: "alice", source: { ...source, ownerGroup: null }, entries: [{ url: "https://short.example/article", guid: null, title: "Titre sans texte", summary: "Titre sans texte", publishedAt: null, author: null, credits: [], links: [] }], now: clock });
+  const model = fakeModel(() => { throw new Error("Aucune inférence ne doit être appelée."); });
+  const handlers = engineHandlers({ db, accounts, topics: w.topics, publications: createPublicationStore({ vault: w.vault, db }), sources, fetch: createPoliteFetch({ db, fetch: createSafeFetch() }), llm: bindTo(model.inference), settings: { autoPublish: false, allowPublic: false }, now: () => new Date(clock) });
+  for (let attempt = 0; attempt < 4; attempt++) await tick({ db, accounts, sources, handlers: { "evaluate-story": handlers["evaluate-story"] }, canEvaluate: () => true, now: () => new Date(clock + attempt * 5 * MIN) });
+  const candidate = db.prepare("SELECT status, data FROM watch_candidate WHERE agent_id = ?").get(agentId) as { status: string; data: string };
+  assert.equal(candidate.status, "held");
+  assert.equal(JSON.parse(candidate.data).contentGate.code, "too-short");
+  assert.equal(model.calls.length, 0);
+});
+
 test("lanes: alerts need verification and respect the agent's real ceilings", () => {
   const policy: WatchPolicy = { ...DEFAULT_WATCH_POLICY, enabled: true };
   const now = new Date("2026-01-15T12:00:00Z");
@@ -273,7 +293,7 @@ test("manual re-evaluation: held candidates replayed by the normal pipeline, tra
   const a = await w.approved("alice", "https://a.example/rss", "Source A", [politiks]);
   const b = await w.approved("alice", "https://b.example/rss", "Source B", [politiks]);
   let clock = Date.parse("2026-01-15T12:00:00Z");
-  const entry = (url: string, title: string, summary: string) => ({ url, guid: null, title, summary, publishedAt: null, author: null, credits: [], links: [] });
+  const entry = (url: string, title: string, summary: string) => ({ url, guid: null, title, summary: completeSummary(summary), publishedAt: null, author: null, credits: [], links: [] });
   recordEntries(db, { owner: "alice", source: { ...a, ownerGroup: null }, entries: [entry("https://a.example/1", "Le gouvernement présente son budget", "Le gouvernement a présenté mercredi le projet de budget pour 2027."), entry("https://a.example/2", "Le Sénat rejette une motion de censure", "La motion de censure a été rejetée par le Sénat jeudi soir."), entry("https://a.example/3", "Le Conseil d'État annule un décret", "Le Conseil d'État a annulé lundi le décret sur les retraites anticipées.")], now: clock });
   recordEntries(db, { owner: "alice", source: { ...b, ownerGroup: null }, entries: [entry("https://b.example/1", "Budget 2027 : le projet présenté", "Le projet de budget pour 2027 a été présenté mercredi par le gouvernement.")], now: clock });
   // First prompt: a single quoted voice, every story held.
@@ -407,7 +427,7 @@ test("pipeline: relevance, verification, holds, duplicates, developments, contin
 
   let clock = Date.parse("2026-01-15T12:00:00Z");
   const add = (source: { id: string; publisher: string; topicIds: string[] }, entries: { title: string; summary: string; credits?: string[] }[]) =>
-    recordEntries(db, { owner: "alice", source: { ...source, ownerGroup: null }, entries: entries.map((entry, i) => ({ url: `https://example.org/${randomUUID()}`, guid: null, title: entry.title, summary: entry.summary, publishedAt: new Date(clock - i * MIN).toISOString(), author: null, credits: entry.credits ?? [], links: [] })), now: clock });
+    recordEntries(db, { owner: "alice", source: { ...source, ownerGroup: null }, entries: entries.map((entry, i) => ({ url: `https://example.org/${randomUUID()}`, guid: null, title: entry.title, summary: completeSummary(entry.summary), publishedAt: new Date(clock - i * MIN).toISOString(), author: null, credits: entry.credits ?? [], links: [] })), now: clock });
   const dispatch = "Le Parlement a définitivement adopté jeudi la réforme des retraites, qui repousse l'âge légal à 64 ans.";
   add(quotidien, [
     { title: "Le Parlement adopte la réforme des retraites", summary: `Paris (AFP) - ${dispatch}`, credits: ["afp"] },
@@ -558,7 +578,7 @@ test("pipeline: unavailable server keeps the job and the completed stages; inval
   const agentId = await w.agent("alice", politiks);
   const a = await w.approved("alice", "https://a.example/rss", "Source A", [politiks]);
   let clock = Date.parse("2026-01-15T12:00:00Z");
-  recordEntries(db, { owner: "alice", source: { ...a, ownerGroup: null }, entries: [{ url: "https://a.example/1", guid: null, title: "Le gouvernement présente son budget", summary: "Le gouvernement a présenté mercredi le projet de budget pour 2027.", publishedAt: null, author: null, credits: [], links: [] }], now: clock });
+  recordEntries(db, { owner: "alice", source: { ...a, ownerGroup: null }, entries: [{ url: "https://a.example/1", guid: null, title: "Le gouvernement présente son budget", summary: completeSummary("Le gouvernement a présenté mercredi le projet de budget pour 2027."), publishedAt: null, author: null, credits: [], links: [] }], now: clock });
   let extractionDown = true;
   let garbage = false;
   const model = fakeModel((stage) => {
@@ -588,7 +608,7 @@ test("pipeline: unavailable server keeps the job and the completed stages; inval
   const done = db.prepare("SELECT status, reason FROM watch_candidate WHERE agent_id = ?").get(agentId) as { status: string; reason: string };
   assert.deepEqual([done.status, /une autre voix/.test(done.reason)], ["held", true]);
   // Invalid replies: retried with backoff, then held with an explicit reason.
-  recordEntries(db, { owner: "alice", source: { ...a, ownerGroup: null }, entries: [{ url: "https://a.example/2", guid: null, title: "Le Sénat rejette une motion de censure", summary: "La motion de censure a été rejetée par le Sénat jeudi soir.", publishedAt: null, author: null, credits: [], links: [] }], now: clock });
+  recordEntries(db, { owner: "alice", source: { ...a, ownerGroup: null }, entries: [{ url: "https://a.example/2", guid: null, title: "Le Sénat rejette une motion de censure", summary: completeSummary("La motion de censure a été rejetée par le Sénat jeudi soir."), publishedAt: null, author: null, credits: [], links: [] }], now: clock });
   garbage = true;
   for (let i = 0; i < 8; i++) { await run(); clock += 5 * MIN; }
   const failed = db.prepare("SELECT c.status, c.reason FROM watch_candidate c JOIN watch_story s ON s.id = c.story_id WHERE s.title LIKE '%censure%'").get() as { status: string; reason: string };

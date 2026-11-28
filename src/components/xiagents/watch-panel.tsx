@@ -8,6 +8,7 @@ import type { WatchDiagnostics } from "@/lib/watch/diagnostics";
 import type { Resolution } from "@/lib/llm/types";
 import { resolutionText } from "@/components/llm/format";
 import { PublicationsSettings } from "./publications-settings";
+import { EnrichmentSettingsPanel } from "./enrichment-settings-panel";
 import { WatchDrafts } from "./watch-drafts";
 import { CANDIDATE, LANE, OUTCOME } from "./labels";
 
@@ -16,7 +17,7 @@ type SourceView = WatchDiagnostics["sources"][number];
 const selectClass = "rounded-md border bg-background px-3 py-2";
 const date = (value: string | null) => (value ? new Date(value).toLocaleString("fr-FR", { timeZone: "Europe/Paris", dateStyle: "short", timeStyle: "short" }) : "—");
 const STATUS: Record<string, string> = { proposed: "En attente (collectée, insuffisante seule)", approved: "Approuvée", rejected: "Refusée", disabled: "Désactivée", deleted: "Supprimée" };
-const JOB: Record<string, string> = { "publication-window": "Fenêtre de publication", "editorial-diffusion": "Diffusion de la queue éditoriale", "weekly-review": "Bilan hebdomadaire", "collect-source": "Collecte", "discover-sources": "Découverte de sources", "evaluate-story": "Évaluation d’une actualité", "draft-candidate": "Rédaction d’un brouillon", "publish-alert": "Alerte immédiate" };
+const JOB: Record<string, string> = { "publication-window": "Fenêtre de publication", "editorial-diffusion": "Diffusion de la queue éditoriale", "weekly-review": "Bilan hebdomadaire", "collect-source": "Collecte", "discover-sources": "Découverte de sources", "evaluate-story": "Évaluation d’une actualité", "draft-candidate": "Rédaction d’un brouillon", "enrich-item": "Enrichissement d’une source", "publish-alert": "Alerte immédiate" };
 const JOB_STATE: Record<string, string> = { pending: "Planifiée", running: "En cours", done: "Terminée", failed: "Échec" };
 const NOVELTY: Record<string, string> = { new: "nouveau sujet", development: "nouveau développement", duplicate: "déjà traité" };
 const CLAIM_KIND: Record<string, string> = { fact: "Fait", attributed: "Déclaration attribuée", hypothesis: "Hypothèse", interpretation: "Interprétation" };
@@ -52,6 +53,7 @@ export function WatchPanel({ agentId, data, topics, agentTopicIds }: { agentId: 
 
   return <section aria-labelledby="xiagent-watch-title" className="space-y-6 border-b p-4">
     <p className="text-sm">État : <strong>{status}</strong> · Publication automatique : <strong>{data.autoPublish ? "autorisée" : "désactivée"}</strong>{data.nextWindow && <> · Prochaine fenêtre : {date(data.nextWindow)}</>}</p>
+    <EnrichmentSettingsPanel agentId={agentId} />
     <p className="text-sm">Mode autonome : <strong>{data.watch.policy.autoPublish ? `activé (${data.watch.policy.visibility === "public" ? "public" : "privé"})` : "désactivé"}</strong> · Opérateur : publication automatique {data.autoPublish ? "autorisée" : "non autorisée (XI_WATCH_AUTOPUBLISH)"}, publique {data.allowPublic ? "autorisée" : "non autorisée (XI_WATCH_AUTOPUBLISH_PUBLIC)"}{data.watch.publicConfirmedAt && <> · publication publique confirmée le {date(data.watch.publicConfirmedAt)}</>}</p>
     {data.publishBlocks.length > 0 && <p className="text-sm">Aucun brouillon ne peut être publié automatiquement : {data.publishBlocks.join(" ")}</p>}
     <p className="text-sm">Worker : {data.worker.lastTickAt ? <>dernier passage {date(data.worker.lastTickAt)}{data.worker.stale && <strong className="text-destructive"> — aucun passage depuis plus de 30 min</strong>}</> : <strong className="text-destructive">aucun passage enregistré</strong>}{data.worker.lastError && <span className="text-destructive"> · dernière erreur {date(data.worker.lastErrorAt)} : {data.worker.lastError}</span>}{data.failedJobs > 0 && <span className="text-destructive"> · {data.failedJobs} tâche(s) en échec</span>}</p>

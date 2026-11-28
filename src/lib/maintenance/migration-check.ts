@@ -28,6 +28,7 @@ import { migrateEditorialQueue, syncEditorialQueue } from "../watch/queue";
 import { migrateWatchItems } from "../watch/stories";
 import { migrateSourceTrust } from "../watch/trust";
 import { migrateWatchWorker } from "../watch/worker";
+import { migrateEnrichment } from "../watch/enrichment/store";
 import { migrateAgentPins } from "../xiagents/pins";
 import { migrateAgentReports } from "../xiagents/reports";
 
@@ -40,7 +41,7 @@ export function migrateSchemas(db: Database.Database) {
   for (const migrate of [
     migrateAvatarPreferences, migratePublicationIndex, migrateGraphIndex, migrateWatchJobs, migrateOrchestrator, migrateWatchWorker, migrateSystemAgents, migrateInstanceOwner,
     migrateLLM, migrateWatchHosts, migrateWatchItems, migrateWatchCollection, migrateSourceTrust, migrateWatchCandidates, migrateWatchDecisions, migrateEditorialQueue,
-    migrateArbitrations, migratePublicationFormat, migrateKonstruktor, migrateSuggestions, migrateAgentPins, migrateAccountConfig, migrateAgentReports, migrateAgentCycles,
+    migrateArbitrations, migratePublicationFormat, migrateKonstruktor, migrateSuggestions, migrateAgentPins, migrateAccountConfig, migrateAgentReports, migrateAgentCycles, migrateEnrichment,
   ]) migrate(db);
 }
 

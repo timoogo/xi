@@ -2,14 +2,15 @@ import { z } from "zod";
 import { defineDomain } from "../config/types";
 
 export const enrichmentStrategySchema = z.enum(["never", "fallback", "always"]);
-export type EnrichmentSettings = { strategy: z.infer<typeof enrichmentStrategySchema> };
+export const enrichmentProviderSchema = z.object({ page: z.boolean(), crossref: z.boolean(), europepmc: z.boolean() }).partial().strict();
+export type EnrichmentSettings = { strategy: z.infer<typeof enrichmentStrategySchema>; providers: z.infer<typeof enrichmentProviderSchema> };
 
 /** Configuration of the new source-enrichment pipeline only; existing discovery is independent. */
 export const enrichmentDomain = defineDomain<EnrichmentSettings>({
   namespace: "enrichment",
-  fields: { strategy: enrichmentStrategySchema },
-  native: { strategy: "never" },
-  levels: ["agent"],
+  fields: { strategy: enrichmentStrategySchema, providers: enrichmentProviderSchema },
+  native: { strategy: "never", providers: { page: true, crossref: true, europepmc: true } },
+  levels: ["account", "agent"],
   installation: env => {
     const raw = env.XI_ENRICH_MAX_STRATEGY;
     if (raw === undefined) return {};

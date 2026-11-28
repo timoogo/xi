@@ -24,6 +24,8 @@ import { purgeItems } from "./stories";
 import { createPublisher, planAlerts, purgeDecisions, type PublishSettings } from "./publisher";
 import { TopicError } from "../topics/types";
 import { control as ownerCommand } from "../xiagents/control";
+import { enrichItemHandler, planEnrichment } from "./enrichment/service";
+import { purgeEnrichment } from "./enrichment/store";
 
 /** `ready` (wait): the awaited event, rechecked atomically with the wait so a wake-up during the run is never lost. */
 export type HandlerResult = { status: "done"; result?: unknown } | { status: "wait"; until: Date; reason: string; ready?: () => boolean };
@@ -176,6 +178,7 @@ export function engineHandlers({ db, accounts, topics, publications, sources, fe
     ...windowHandlers({ db, accounts, sources, publications, settings, arbitration, now: clock }),
     "collect-source": collectHandler({ db, sources, fetch, now: clock }),
     "discover-sources": discoverHandler({ db, sources, agents: () => accounts.watchAgents(), fetch, now: clock }),
+    "enrich-item": enrichItemHandler({ db, fetch, now: clock }),
     "evaluate-story": evaluateHandler({ db, accounts, topics, publications, sources, llm: observedLLM, now: clock }),
     "draft-candidate": draftHandler({ db, accounts, topics, publications, llm: observedLLM, now: clock }),
   };
@@ -249,6 +252,7 @@ export async function tick({ db, accounts, sources, handlers, enrichment, review
     }
   }
   if (sources || handlers["evaluate-story"]) planned += planAgentCycles(db, queue, sources ? await sources.collectable() : [], watching, lightly, canEvaluate, clock(), { collect: true, fetch: !!sources && !!handlers["collect-source"], evaluate: !!handlers["evaluate-story"], grants, env: process.env });
+  if (sources && handlers["enrich-item"]) planned += await planEnrichment(db, queue, accounts, sources, watching.filter(canEvaluate), clock(), process.env);
   if (handlers["discover-sources"]) planned += planDiscovery(queue, watching, clock());
   if (handlers["evaluate-story"]) {
     planned += planEvaluation(db, queue, lightly, canEvaluate, clock(), { major: true });
@@ -278,9 +282,10 @@ export async function tick({ db, accounts, sources, handlers, enrichment, review
   // What this pass published or withdrew (alerts, windows) leaves the queue now, not at the next pass.
   if (handlers["publication-window"] || diffusion) syncEditorialQueue(db, clock());
   const purged = queue.purge(30 * 86_400_000);
+  const purgedEnrichment = purgeEnrichment(db, clock());
   const purgedItems = sources ? purgeItems(db, clock()) + purgeCandidates(db, clock()) + purgeDecisions(db, clock()) : 0;
   const purgedRuns = purgeRuns(db, agents, clock(), retentionDays);
-  const summary = { planned, ...drained, resumed: resumed.length, caughtUp, purged, purgedItems, purgedRuns, queue: queue.counts() };
+  const summary = { planned, ...drained, resumed: resumed.length, caughtUp, purged, purgedEnrichment, purgedItems, purgedRuns, queue: queue.counts() };
   recordWorker(db, { at: clock(), summary });
   emit(observer, { event: "worker.end", ...drained, durationMs: Math.round(performance.now() - startedAt) });
   return summary;

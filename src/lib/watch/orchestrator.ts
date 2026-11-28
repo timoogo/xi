@@ -26,7 +26,7 @@ export const OUTAGE_MS = 30 * MINUTE;
 export type Trigger = "calendar" | "manual" | "catch-up" | "major-event";
 export const TRIGGER_LABELS: Record<Trigger, string> = { calendar: "Calendrier", manual: "Manuel", "catch-up": "Rattrapage", "major-event": "Événement majeur" };
 /** Monitoring tasks follow the watch calendar; publication tasks check the publish calendar themselves. */
-export const WATCH_KINDS = ["discover-sources", "evaluate-story", "draft-candidate"] as const;
+export const WATCH_KINDS = ["discover-sources", "evaluate-story", "draft-candidate", "enrich-item"] as const;
 /** The central diffuser of the editorial queue (publisher.ts `diffuse`): one job at a time across processes. */
 export const DIFFUSION_KIND = "editorial-diffusion";
 export const PUBLISH_KINDS = ["publication-window", "weekly-review", "publish-alert", DIFFUSION_KIND] as const;
@@ -40,7 +40,7 @@ export const SYSTEM_CONCURRENCY = 1;
 /** Jobs that call the local model: they share XI_INFERENCE_CONCURRENCY across processes. */
 export const INFERENCE_KINDS = ["evaluate-story", "draft-candidate", "enrich-publication", SYSTEM_TASK_KIND] as const;
 /** Concurrency limits of every drain: the local model, and the system agents' share of it. */
-export const drainLimits = (inferenceConcurrency: number) => [{ kinds: INFERENCE_KINDS, max: inferenceConcurrency }, { kinds: [SYSTEM_TASK_KIND], max: SYSTEM_CONCURRENCY }, { kinds: [DIFFUSION_KIND], max: 1 }];
+export const drainLimits = (inferenceConcurrency: number) => [{ kinds: INFERENCE_KINDS, max: inferenceConcurrency }, { kinds: [SYSTEM_TASK_KIND], max: SYSTEM_CONCURRENCY }, { kinds: [DIFFUSION_KIND], max: 1 }, { kinds: ["enrich-item"], max: 1 }];
 /** XI_INFERENCE_CONCURRENCY (1–16, default 1): inference jobs at once, across the worker and the web server. */
 export const inferenceConcurrency = (env: Record<string, string | undefined> = process.env) => {
   const value = Number(env.XI_INFERENCE_CONCURRENCY);
