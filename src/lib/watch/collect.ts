@@ -65,7 +65,7 @@ export function planCollection(db: Database.Database, queue: JobQueue, sources: 
     // A manual request and a scheduled cycle can refer to the same source. A single
     // pending/running request is shared; do not fetch again before the source is due.
     if (db.prepare("SELECT 1 FROM watch_job WHERE kind = 'collect-source' AND state IN ('pending','running') AND json_extract(payload, '$.sourceId') = ?").get(source.id)) continue;
-    if (queue.enqueue({ kind: "collect-source", key: `collect-source:${source.id}:${due}`, payload: { sourceId: source.id, owner: source.owner }, runAfter: now, maxAttempts: 3, priority }).created) planned++;
+    if (queue.enqueue({ kind: "collect-source", key: `collect-source:${source.id}:${due}`, owner: source.owner, payload: { sourceId: source.id, owner: source.owner }, runAfter: now, maxAttempts: 3, priority }).created) planned++;
   }
   return planned;
 }
@@ -75,7 +75,7 @@ export function planDiscovery(queue: JobQueue, agents: WatchAgent[], now: number
   let planned = 0;
   const day = nightWindow(new Date(now)).date;
   for (const agent of runningAgents(agents)) {
-    if (queue.enqueue({ kind: "discover-sources", key: `discover-sources:${agent.id}:${day}`, payload: { agentId: agent.id }, runAfter: now, maxAttempts: 2 }).created) planned++;
+    if (queue.enqueue({ kind: "discover-sources", key: `discover-sources:${agent.id}:${day}`, owner: agent.owner, payload: { agentId: agent.id }, runAfter: now, maxAttempts: 2 }).created) planned++;
   }
   return planned;
 }
@@ -205,6 +205,11 @@ export function discoverHandler({ db, sources, agents, fetch, now = Date.now }: 
     if (!agent) return { status: "done", result: { outcome: "skipped", reason: "not-running" } };
     const topics = new Set(agentTopics(agent));
     const { sources: catalog } = await sources.list(agent.owner, { includeDeleted: true });
+    // Fair scheduling can serve discovery between source fetches. Wait for the
+    // agent's currently queued sources so discovery sees the complete fresh set.
+    // A bounded wait prevents a failed or indefinitely delayed source blocking it forever.
+    const pending = catalog.some(source => source.topicIds.some(topic => topics.has(topic)) && !!db.prepare("SELECT 1 FROM watch_job WHERE kind='collect-source' AND state IN ('pending','running') AND json_extract(payload,'$.sourceId')=?").get(source.id));
+    if (pending && now() - job.createdAt < 30 * 60_000) return { status: "wait", until: new Date(now() + 60_000), reason: "Découverte en attente des collectes de sources." };
     if (catalog.filter(source => source.status === "proposed").length >= MAX_PENDING) return { status: "done", result: { outcome: "skipped", reason: "too-many-pending" } };
     const known = new Set(catalog.flatMap(source => [host(source.url), source.site && host(source.site)]).filter((value): value is string => !!value));
     const trust = await trustResolver(db, sources, agent.owner);

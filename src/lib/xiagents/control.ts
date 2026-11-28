@@ -65,11 +65,13 @@ export async function control({ db, accounts, sources, now = () => new Date() }:
   if (command.task === "watch" || command.task === "collect" || command.task === "evaluate") {
     if (agent.autonomy && !agent.autonomy.ok) throw new TopicError("Configuration d’autonomie illisible.", 409);
     const kind = command.task === "evaluate" ? "evaluate" : "collect";
+    const topics = new Set([agent.primaryTopicId, ...agent.secondaryTopicIds]);
+    const planned = kind === "collect" ? (await sources.collectable()).filter(source => source.owner === owner && source.topicIds.some(topic => topics.has(topic))).length : 1;
     requestCycle(db, agent, kind, at, runId);
     // The request schedules a normal cycle; the grant admits that cycle outside its calendar.
     grant(db, { id: `manual:${runId}`, agentId: id, owner, kind: "manual", from: at, until: at + HOUR, reason: "Veille lancée manuellement." }, at);
     const log = `Cycle ${kind} demandé ; exécution au prochain passage du worker, sous réserve de la politesse des sources.`;
-    return { runId: record(`manual-${kind}`, log, { until: new Date(at + HOUR).toISOString() }), planned: 1 };
+    return { runId: record(command.task === "watch" ? "manual-watch" : `manual-${kind}`, log, { until: new Date(at + HOUR).toISOString() }), planned };
   }
   if (command.task === "reanalyze-held") {
     const { relaunched, skipped } = relaunchHeld(db, queue, agent, at, runId);

@@ -126,7 +126,7 @@ export function planDrafting(db: Database.Database, queue: JobQueue, agents: Wat
     const level = agent.autonomy?.values.level ?? "autonomous";
     if (level === "manual") continue;
     const rows = db.prepare<[string], { story_id: string; story_version: number; lane: string; importance: number | null }>(`SELECT story_id, story_version, lane, importance FROM watch_candidate WHERE agent_id = ? AND status = 'accepted' AND lane IN (${major ? "'immediate'" : "'night', 'immediate'"})`).all(agent.id);
-    for (const row of rows) if ((level === "autonomous" || row.lane === "immediate" || (row.importance ?? 0) >= agent.watch.policy.alertThreshold) && !tooOld(db, agent.owner, row.story_id, row.lane, now) && queue.enqueue({ kind: "draft-candidate", key: `draft-candidate:${agent.id}:${row.story_id}:${row.story_version}`, payload: { agentId: agent.id, storyId: row.story_id, version: row.story_version, ...(major ? { trigger: "major-event" } : {}) }, runAfter: now, maxAttempts: 3, priority: major ? PRIORITY.major : PRIORITY.ordinary }).created) planned++;
+    for (const row of rows) if ((level === "autonomous" || row.lane === "immediate" || (row.importance ?? 0) >= agent.watch.policy.alertThreshold) && !tooOld(db, agent.owner, row.story_id, row.lane, now) && queue.enqueue({ kind: "draft-candidate", key: `draft-candidate:${agent.id}:${row.story_id}:${row.story_version}`, owner: agent.owner, payload: { agentId: agent.id, storyId: row.story_id, version: row.story_version, ...(major ? { trigger: "major-event" } : {}) }, runAfter: now, maxAttempts: 3, priority: major ? PRIORITY.major : PRIORITY.ordinary }).created) planned++;
   }
   return planned;
 }
@@ -140,7 +140,7 @@ export function prepareDraft(db: Database.Database, queue: JobQueue, agent: Watc
   const row = db.prepare<[string, string], { status: string; story_version: number }>("SELECT status, story_version FROM watch_candidate WHERE agent_id = ? AND story_id = ?").get(agent.id, storyId);
   if (!row) throw new TopicError("Information introuvable.", 404);
   if (row.status !== "accepted") throw new TopicError("Seules les informations vérifiées et retenues peuvent préparer une publication.", 409);
-  queue.enqueue({ kind: "draft-candidate", key: `draft-candidate:manual:${runId}`, payload: { agentId: agent.id, storyId, version: row.story_version, trigger: "manual" }, runAfter: now, maxAttempts: 3, priority: PRIORITY.manual });
+  queue.enqueue({ kind: "draft-candidate", key: `draft-candidate:manual:${runId}`, owner: agent.owner, payload: { agentId: agent.id, storyId, version: row.story_version, trigger: "manual" }, runAfter: now, maxAttempts: 3, priority: PRIORITY.manual });
 }
 
 type CandidateRow = { story_id: string; story_version: number; status: string; lane: string | null; topic_id: string | null; relevance: number | null; novelty: number | null; importance: number | null; related_publication_id: string | null; data: string; prompt_version: string };

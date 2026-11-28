@@ -68,6 +68,7 @@ export async function drainJobs({ queue, handlers, leaseMs = 5 * 60_000, maxJobs
         if (admission && !admission.allowed) {
           // Not started: no attempt consumed, no history row (the job did not run).
           const status = queue.wait(job, admission.until, admission.reason) ? "deferred" : "lost";
+          if (status === "deferred") queue.restoreTurn(job.turn);
           summary[status]++;
           scope.emit({ event: "task.end", status, durationMs: Math.round(performance.now() - startedAt), level: "debug" });
           return;
@@ -244,7 +245,7 @@ export async function tick({ db, accounts, sources, handlers, enrichment, review
   const diffusion = !!handlers[DIFFUSION_KIND];
   for (const agent of agents) {
     for (const job of planAgentJobs(agent, now(), { queue: diffusion })) {
-      if (handlers[job.kind] && queue.enqueue({ kind: job.kind, key: job.key, payload: job.payload, runAfter: job.runAfter.getTime(), maxAttempts: 3 }).created) planned++;
+      if (handlers[job.kind] && queue.enqueue({ kind: job.kind, key: job.key, payload: job.payload, owner: agent.owner, runAfter: job.runAfter.getTime(), maxAttempts: 3 }).created) planned++;
     }
   }
   if (sources || handlers["evaluate-story"]) planned += planAgentCycles(db, queue, sources ? await sources.collectable() : [], watching, lightly, canEvaluate, clock(), { collect: true, fetch: !!sources && !!handlers["collect-source"], evaluate: !!handlers["evaluate-story"], grants, env: process.env });

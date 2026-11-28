@@ -192,7 +192,7 @@ export function planTrustRecheck(db: Database.Database, { owner, sourceId, scope
   let planned = 0;
   for (const row of rows) {
     if (queued.get(row.agent_id, row.story_id)!.n) continue;
-    if (queue.enqueue({ kind: "evaluate-story", key: `evaluate-story:recheck:${row.agent_id}:${row.story_id}:${now}`, payload: { agentId: row.agent_id, storyId: row.story_id, version: row.item_count, recheck: true }, runAfter: now, maxAttempts: 3 }).created) planned++;
+    if (queue.enqueue({ kind: "evaluate-story", key: `evaluate-story:recheck:${row.agent_id}:${row.story_id}:${now}`, owner, payload: { agentId: row.agent_id, storyId: row.story_id, version: row.item_count, recheck: true }, runAfter: now, maxAttempts: 3 }).created) planned++;
   }
   return planned;
 }

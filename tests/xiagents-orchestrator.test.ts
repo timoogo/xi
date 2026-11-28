@@ -203,6 +203,21 @@ test("retention: agent setting wins over the global one; running rows are kept",
   db.close();
 });
 
+test("retention caps long settings at 30 days and retains attempts of active jobs", () => {
+  const db = new Database(":memory:"), now = at("2026-03-30T00:00:00Z"), a = agent({ retentionDays: 90 });
+  const queue = createJobQueue(db, () => now);
+  const active = queue.enqueue({ kind: "evaluate-story", key: "active", payload: {}, owner: "alice" }).job;
+  startRun(db, { id: "old-active", jobId: active.id, agentId: a.id, owner: "alice", kind: "evaluate-story", trigger: "calendar" }, now - 40 * DAY);
+  finishRun(db, "old-active", "waiting", now - 40 * DAY);
+  startRun(db, { id: "old-finished", agentId: a.id, owner: "alice", kind: "evaluate-story", trigger: "calendar" }, now - 40 * DAY);
+  finishRun(db, "old-finished", "done", now - 40 * DAY);
+  startRun(db, { id: "recently-finished", agentId: a.id, owner: "alice", kind: "evaluate-story", trigger: "calendar" }, now - 40 * DAY);
+  finishRun(db, "recently-finished", "done", now - DAY);
+  assert.equal(purgeRuns(db, [a], now, 90), 1);
+  assert.deepEqual(listRuns(db, "alice").map(run => run.id).sort(), ["old-active", "recently-finished"]);
+  db.close();
+});
+
 async function stores(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "xi-control-"));
   const vault = await openVault(root);

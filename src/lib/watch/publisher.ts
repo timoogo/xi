@@ -512,7 +512,7 @@ export function planAlerts(db: Database.Database, queue: JobQueue, agents: Watch
   let planned = 0;
   for (const agent of runningAgents(agents)) {
     for (const row of db.prepare<[string], { story_id: string; story_version: number }>("SELECT story_id, story_version FROM watch_candidate WHERE agent_id = ? AND status = 'drafted' AND lane = 'immediate' ORDER BY importance DESC, updated_at").all(agent.id)) {
-      if (queue.enqueue({ kind: "publish-alert", key: `publish-alert:${agent.id}:${row.story_id}:${row.story_version}`, payload: { agentId: agent.id, storyId: row.story_id, storyVersion: row.story_version }, runAfter: now, maxAttempts: 3 }).created) planned++;
+      if (queue.enqueue({ kind: "publish-alert", key: `publish-alert:${agent.id}:${row.story_id}:${row.story_version}`, owner: agent.owner, payload: { agentId: agent.id, storyId: row.story_id, storyVersion: row.story_version }, runAfter: now, maxAttempts: 3 }).created) planned++;
     }
   }
   return planned;

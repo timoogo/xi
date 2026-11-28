@@ -17,6 +17,7 @@ import { migrateInstanceOwner } from "../system-agents/owner";
 import { migrateSystemAgents } from "../system-agents/store";
 import { createTopicStore } from "../topics/store";
 import { migrateWatchCollection } from "../watch/collect";
+import { migrateAgentCycles } from "../watch/cycles";
 import { migrateWatchCandidates } from "../watch/evaluate";
 import { migratePublicationFormat } from "../watch/format-store";
 import { migrateWatchJobs } from "../watch/jobs";
@@ -28,6 +29,7 @@ import { migrateWatchItems } from "../watch/stories";
 import { migrateSourceTrust } from "../watch/trust";
 import { migrateWatchWorker } from "../watch/worker";
 import { migrateAgentPins } from "../xiagents/pins";
+import { migrateAgentReports } from "../xiagents/reports";
 
 /**
  * Every application schema (Better Auth's own tables aside), in dependency order. Each step only
@@ -38,7 +40,7 @@ export function migrateSchemas(db: Database.Database) {
   for (const migrate of [
     migrateAvatarPreferences, migratePublicationIndex, migrateGraphIndex, migrateWatchJobs, migrateOrchestrator, migrateWatchWorker, migrateSystemAgents, migrateInstanceOwner,
     migrateLLM, migrateWatchHosts, migrateWatchItems, migrateWatchCollection, migrateSourceTrust, migrateWatchCandidates, migrateWatchDecisions, migrateEditorialQueue,
-    migrateArbitrations, migratePublicationFormat, migrateKonstruktor, migrateSuggestions, migrateAgentPins, migrateAccountConfig,
+    migrateArbitrations, migratePublicationFormat, migrateKonstruktor, migrateSuggestions, migrateAgentPins, migrateAccountConfig, migrateAgentReports, migrateAgentCycles,
   ]) migrate(db);
 }
 

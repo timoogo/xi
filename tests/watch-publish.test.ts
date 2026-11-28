@@ -136,6 +136,8 @@ test("configuration is re-checked at the exact moment: pause, autonomous mode, v
 
 test("weekly review: only verified material of real value, one post per subject, never after a recent publication", { timeout: 30_000 }, async t => {
   const w = await world(t, "2026-01-11T03:30:00Z"); // Sunday 04:30 Paris
+  const { autonomyDomain } = await import("../src/lib/xiagents/autonomy");
+  await w.accounts.patchAgentConfig("alice", w.agentId, autonomyDomain, { revision: null, set: { level: "autonomous" } });
   const insert = (title: string, importance: number) => {
     const story = randomUUID();
     w.db.prepare("INSERT INTO watch_story (id, owner, title, first_seen_at, last_seen_at, item_count, publisher_count, independent_count, topic_ids, updated_at) VALUES (?, 'alice', ?, ?, ?, 2, 2, 2, ?, ?)").run(story, title, w.clock.now - 2 * DAY, w.clock.now - 2 * DAY, JSON.stringify([w.topicId]), w.clock.now);
@@ -281,6 +283,8 @@ test("format limits re-checked at publication; weekly review can be turned off",
   assert.equal(w.decisions().at(-1)!.outcome, "abandoned");
 
   const sunday = await world(t, "2026-01-11T03:30:00Z");
+  const { autonomyDomain } = await import("../src/lib/xiagents/autonomy");
+  await sunday.accounts.patchAgentConfig("alice", sunday.agentId, autonomyDomain, { revision: null, set: { level: "autonomous" } });
   await sunday.policy({ weeklyReview: false });
   const job = { id: "w", kind: "weekly-review", key: "w", payload: { agentId: sunday.agentId }, state: "running" as const, runAfter: 0, attempts: 1, maxAttempts: 3, leaseToken: "t", leaseUntil: 0, lastError: null, result: null, createdAt: 0, updatedAt: 0 };
   assert.deepEqual(await sunday.handlers()["weekly-review"](job), { status: "done", result: { outcome: "skipped", reason: "Bilan hebdomadaire désactivé pour ce ΞAgent." } });

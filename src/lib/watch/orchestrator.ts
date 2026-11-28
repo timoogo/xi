@@ -234,21 +234,24 @@ export function getRun(db: Database.Database, owner: string, id: string) {
 }
 
 /**
- * Retention of detailed execution logs: the agent's own setting, else the global one
- * (XI_RUN_RETENTION_DAYS, 30 days by default). Publications, their sources, drafts and
- * publication decisions live elsewhere and are not touched here.
+ * Detailed execution logs are retained for at most 30 days after an attempt
+ * finishes. Existing shorter agent/installation settings remain effective.
+ * An active job and its attempts are kept until it resolves.
  */
 export function purgeRuns(db: Database.Database, agents: readonly WatchAgent[], now: number, globalDays = DEFAULT_RETENTION_DAYS) {
   migrateOrchestrator(db);
   let purged = 0;
+  const maxDays = Math.min(DEFAULT_RETENTION_DAYS, globalDays);
+  const hasJobs = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_job'").get();
+  const inactive = hasJobs ? " AND NOT EXISTS (SELECT 1 FROM watch_job j WHERE j.id = xiagent_run.job_id AND j.state IN ('pending','running'))" : "";
   const custom = agents.filter(agent => agentSchedule(agent).retentionDays !== null);
-  for (const agent of custom) purged += db.prepare("DELETE FROM xiagent_run WHERE agent_id = ? AND status != 'running' AND started_at < ?").run(agent.id, now - agentSchedule(agent).retentionDays! * DAY).changes;
+  for (const agent of custom) purged += db.prepare(`DELETE FROM xiagent_run WHERE agent_id = ? AND status != 'running' AND coalesce(finished_at,started_at) < ?${inactive}`).run(agent.id, now - Math.min(DEFAULT_RETENTION_DAYS, agentSchedule(agent).retentionDays!) * DAY).changes;
   const placeholders = custom.map(() => "?").join(", ");
-  purged += db.prepare(`DELETE FROM xiagent_run WHERE status != 'running' AND started_at < ? ${custom.length ? `AND (agent_id IS NULL OR agent_id NOT IN (${placeholders}))` : ""}`).run(now - globalDays * DAY, ...custom.map(agent => agent.id)).changes;
-  purged += db.prepare("DELETE FROM xiagent_grant WHERE until_at < ?").run(now - globalDays * DAY).changes;
+  purged += db.prepare(`DELETE FROM xiagent_run WHERE status != 'running' AND coalesce(finished_at,started_at) < ? ${custom.length ? `AND (agent_id IS NULL OR agent_id NOT IN (${placeholders}))` : ""}${inactive}`).run(now - maxDays * DAY, ...custom.map(agent => agent.id)).changes;
+  purged += db.prepare("DELETE FROM xiagent_grant WHERE until_at < ?").run(now - maxDays * DAY).changes;
   return purged;
 }
 export const globalRetentionDays = (env: Record<string, string | undefined> = process.env) => {
   const days = Number(env.XI_RUN_RETENTION_DAYS);
-  return Number.isInteger(days) && days >= 1 && days <= 365 ? days : DEFAULT_RETENTION_DAYS;
+  return Number.isInteger(days) && days >= 1 && days <= 365 ? Math.min(days, DEFAULT_RETENTION_DAYS) : DEFAULT_RETENTION_DAYS;
 };

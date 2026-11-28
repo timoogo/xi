@@ -306,6 +306,8 @@ test("collector: pending and approved sources, never denied ones, conditional re
   assert.deepEqual(stories.map(s => [s.item_count, s.publisher_count, s.independent_count]), [[3, 3, 2], [1, 1, 1]], "AFP copies count once");
   assert.equal(stories[0].first_published_at, "2026-01-15T09:00:00.000Z");
   // Discovery: a domain cited by two approved sources becomes a proposal, not a collected source.
+  clock += MIN; // Round-robin may have deferred discovery until the source fetches completed.
+  await run();
   const proposals = (await sources.list("alice")).sources.filter(s => s.proposedBy === `agent:${agentId}`);
   assert.equal(proposals.length, 1);
   assert.deepEqual([proposals[0].status, proposals[0].url, proposals[0].publisher, proposals[0].topicIds], ["proposed", `${server.base("newsite.test")}/rss.xml`, "Nouveau Site", [topicId]]);

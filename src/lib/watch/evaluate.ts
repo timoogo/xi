@@ -340,7 +340,7 @@ export function planEvaluation(db: Database.Database, queue: JobQueue, agents: W
       if (watermark !== undefined && !db.prepare("SELECT 1 FROM watch_item i JOIN xiagent_item_order o ON o.item_id=i.id WHERE i.owner = ? AND i.story_id = ? AND o.seq <= ? LIMIT 1").get(agent.owner, story.id, watermark)) continue;
       const existing = db.prepare<[string, string], { story_version: number; status: string }>("SELECT story_version, status FROM watch_candidate WHERE agent_id = ? AND story_id = ?").get(agent.id, story.id);
       if (existing && (existing.story_version === story.item_count || !["held", "accepted", "evaluating"].includes(existing.status))) continue;
-      if (queue.enqueue({ kind: "evaluate-story", key: `evaluate-story:${agent.id}:${story.id}:${story.item_count}`, payload: { agentId: agent.id, storyId: story.id, version: story.item_count, ...(trigger ? { trigger } : {}) }, runAfter: now, maxAttempts: 3, priority: major ? PRIORITY.major : manual ? PRIORITY.manual : PRIORITY.ordinary }).created) { planned++; budget--; }
+      if (queue.enqueue({ kind: "evaluate-story", key: `evaluate-story:${agent.id}:${story.id}:${story.item_count}`, owner: agent.owner, payload: { agentId: agent.id, storyId: story.id, version: story.item_count, ...(trigger ? { trigger } : {}) }, runAfter: now, maxAttempts: 3, priority: major ? PRIORITY.major : manual ? PRIORITY.manual : PRIORITY.ordinary }).created) { planned++; budget--; }
     }
   }
   return planned;
@@ -370,7 +370,7 @@ export function relaunchEvaluation(db: Database.Database, queue: JobQueue, agent
   db.transaction(() => {
     store.start(agent, storyId, story.item_count, row.model ?? "");
     store.update(agent.id, storyId, { reason: "Analyse relancée manuellement.", data: { title: data(row).title } });
-    queue.enqueue({ kind: "evaluate-story", key: `evaluate-story:manual:${runId}`, payload: { agentId: agent.id, storyId, version: story.item_count, trigger: "manual" }, runAfter: now, maxAttempts: 3, priority });
+    queue.enqueue({ kind: "evaluate-story", key: `evaluate-story:manual:${runId}`, owner: agent.owner, payload: { agentId: agent.id, storyId, version: story.item_count, trigger: "manual" }, runAfter: now, maxAttempts: 3, priority });
   })();
   return { previous };
 }
@@ -389,12 +389,19 @@ export function relaunchHeld(db: Database.Database, queue: JobQueue, agent: Watc
   return { relaunched, skipped };
 }
 
-/** Candidates and claims are kept 30 days after their last update. */
+/**
+ * Discard only empty, unused terminal analyses after 30 days. Claims may be
+ * referenced from vault relations which SQLite does not index; never infer that
+ * they are unused from the absence of a database reference. Older published
+ * drafts may also predate the durable evidence snapshot.
+ */
 export function purgeCandidates(db: Database.Database, now: number) {
   migrateWatchCandidates(db);
   const before = now - 30 * DAY;
-  db.prepare("DELETE FROM watch_claim WHERE (agent_id, story_id) IN (SELECT agent_id, story_id FROM watch_candidate WHERE updated_at < ?)").run(before);
-  return db.prepare("DELETE FROM watch_candidate WHERE updated_at < ?").run(before).changes;
+  return db.prepare(`DELETE FROM watch_candidate AS c
+    WHERE c.updated_at < ? AND c.status IN ('held','rejected','merged')
+      AND NOT EXISTS (SELECT 1 FROM watch_claim claim WHERE claim.agent_id=c.agent_id AND claim.story_id=c.story_id)
+      AND CASE WHEN json_valid(c.data) THEN json_type(c.data, '$.extraction') IS NULL AND json_type(c.data, '$.draft') IS NULL ELSE 0 END`).run(before).changes;
 }
 
 // ---------------------------------------------------------------- evaluation

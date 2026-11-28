@@ -208,14 +208,24 @@ function refreshStory(db: Database.Database, story: string, now: number) {
     new Set(rows.map(row => voice(row.publisher))).size, count, JSON.stringify([...new Set(rows.flatMap(row => JSON.parse(row.topic_ids) as string[]))].sort()), now, story);
 }
 
-/** Retention: items and empty stories older than `maxAgeMs` are deleted. */
+/** Remove old unused items; items supporting a retained analysis or claim remain available. */
 export function purgeItems(db: Database.Database, now: number, maxAgeMs = 30 * 86_400_000) {
   migrateWatchItems(db);
   return db.transaction(() => {
     const before = now - maxAgeMs;
-    db.prepare("DELETE FROM watch_item_seen WHERE item_id IN (SELECT id FROM watch_item WHERE fetched_at < ?)").run(before);
-    const items = db.prepare("DELETE FROM watch_item WHERE fetched_at < ?").run(before).changes;
-    db.prepare("DELETE FROM watch_story WHERE NOT EXISTS (SELECT 1 FROM watch_item i WHERE i.story_id = watch_story.id)").run();
+    const hasCandidates = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_candidate'").get();
+    const hasClaims = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_claim'").get();
+    const safe = `${hasCandidates ? " AND NOT EXISTS (SELECT 1 FROM watch_candidate c WHERE c.owner = watch_item.owner AND c.story_id = watch_item.story_id)" : ""}${hasClaims ? `
+      AND NOT EXISTS (SELECT 1 FROM watch_claim c WHERE CASE WHEN json_valid(c.evidence)
+        THEN CASE WHEN json_type(c.evidence, '$.quotes') = 'array'
+          THEN EXISTS (SELECT 1 FROM json_each(c.evidence, '$.quotes') q WHERE CASE WHEN q.type = 'object'
+            THEN CASE WHEN json_type(q.value, '$.itemId') = 'text' THEN json_extract(q.value, '$.itemId') = watch_item.id ELSE 1 END
+            ELSE 1 END)
+          ELSE 1 END
+        ELSE 1 END)` : ""}`;
+    db.prepare(`DELETE FROM watch_item_seen WHERE item_id IN (SELECT id FROM watch_item WHERE fetched_at < ? ${safe})`).run(before);
+    const items = db.prepare(`DELETE FROM watch_item WHERE fetched_at < ? ${safe}`).run(before).changes;
+    db.prepare(`DELETE FROM watch_story WHERE NOT EXISTS (SELECT 1 FROM watch_item i WHERE i.story_id = watch_story.id)${hasCandidates ? " AND NOT EXISTS (SELECT 1 FROM watch_candidate c WHERE c.story_id=watch_story.id AND c.owner=watch_story.owner)" : ""}`).run();
     return items;
   })();
 }

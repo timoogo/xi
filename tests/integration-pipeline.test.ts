@@ -114,6 +114,8 @@ test("integration: Konstruktor → validation → deployment → collection → 
   const done = await app.deployments.run("alice", deploymentId);
   assert.equal(done.state, "completed", JSON.stringify(done.steps.find(step => step.error)));
   const agentId = done.ids.agentId!;
+  const { autonomyDomain } = await import("../src/lib/xiagents/autonomy");
+  await app.accounts.patchAgentConfig("alice", agentId, autonomyDomain, { revision: null, set: { level: "autonomous" } });
   assert.equal((await app.deployments.run("alice", deploymentId)).state, "completed", "idempotent");
   assert.equal((await app.accounts.watchAgents()).filter(agent => agent.owner === "alice").length, 1);
   const policy = (await app.accounts.watchPolicy("alice", agentId)).policy;
