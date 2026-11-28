@@ -13,8 +13,7 @@ export const autonomyFields = {
 
 export const autonomySchema = z.object(autonomyFields).partial().strict();
 export type AgentAutonomy = z.infer<typeof autonomySchema>;
-export type AutonomySettings = z.infer<ReturnType<typeof fullAutonomySchema>>;
-function fullAutonomySchema() { return z.object(autonomyFields); }
+export type AutonomySettings = z.infer<z.ZodObject<typeof autonomyFields>>;
 
 function envSeconds(env: Env, key: string, fallback: number, min: number, max: number, problems?: string[]): number {
   const raw = env[key];

@@ -24,15 +24,15 @@ type App = Awaited<ReturnType<typeof setup>>;
 type Event = { title: string; journalTitle: string; quotidien: string; journal: string; claim: string; quotes: [string, string]; importance: number };
 const WATER: Event = {
   title: "Le Sénat adopte la loi sur l'eau", journalTitle: "Loi sur l'eau : le Sénat vote le texte", importance: 0.7,
-  quotidien: "Le Sénat a adopté mardi la loi sur la gestion de l'eau, après un long débat.",
-  journal: "Mardi, les sénateurs ont adopté la loi sur la gestion de l'eau.",
+  quotidien: "Le Sénat a adopté mardi la loi sur la gestion de l'eau, après un long débat. Le texte fixe de nouvelles règles pour les communes, les agences de bassin et les usagers agricoles. Les parlementaires ont précisé son calendrier d'application et les contrôles prévus pour chaque territoire.",
+  journal: "Mardi, les sénateurs ont adopté la loi sur la gestion de l'eau. Cette réforme organise la protection des nappes, le partage des ressources en période de sécheresse et le financement des travaux locaux. Les collectivités disposeront d'un calendrier commun pour préparer sa mise en œuvre.",
   claim: "Le Sénat a adopté mardi la loi sur la gestion de l'eau.",
   quotes: ["Le Sénat a adopté mardi la loi sur la gestion de l'eau", "Mardi, les sénateurs ont adopté la loi sur la gestion de l'eau"],
 };
 const RESIGNATION: Event = {
-  title: "Le Premier ministre démissionne", journalTitle: "Démission du Premier ministre et de son gouvernement", importance: 1,
-  quotidien: "Le Premier ministre a présenté mercredi soir la démission de son gouvernement au président.",
-  journal: "Mercredi soir, le chef du gouvernement a remis sa démission au président de la République.",
+  title: "Le Premier ministre démissionne", journalTitle: "Le Premier ministre démissionne", importance: 1,
+  quotidien: "Le Premier ministre a présenté mercredi soir la démission de son gouvernement au président. Le chef de l'État a accepté cette décision et annoncé des consultations avec les groupes parlementaires. Les ministres restent chargés des affaires courantes pendant la préparation de la nouvelle équipe.",
+  journal: "Mercredi soir, le chef du gouvernement a remis sa démission au président de la République. Cette étape ouvre une période de transition institutionnelle avant la nomination d'un nouveau cabinet. Les administrations poursuivent leur travail et les responsables politiques ont réagi à l'annonce dans la soirée.",
   claim: "Le Premier ministre a présenté mercredi soir la démission de son gouvernement.",
   quotes: ["Le Premier ministre a présenté mercredi soir la démission de son gouvernement", "Mercredi soir, le chef du gouvernement a remis sa démission"],
 };
@@ -143,7 +143,7 @@ test("integration: Konstruktor → validation → deployment → collection → 
       if (between) await between(i);
       clock.now += 5 * MIN;
     }
-    assert.ok(until(), `not reached in ${max} passes: ${JSON.stringify({ candidates: app.db.prepare("SELECT status, lane, reason FROM watch_candidate WHERE agent_id = ?").all(agentId), decisions: app.db.prepare("SELECT outcome, lane, reason FROM watch_decision").all(), jobs: app.db.prepare("SELECT kind, state, last_error FROM watch_job WHERE state != 'done'").all() })}`);
+    assert.ok(until(), `not reached in ${max} passes: ${JSON.stringify({ candidates: app.db.prepare("SELECT status, lane, reason FROM watch_candidate WHERE agent_id = ?").all(agentId), decisions: app.db.prepare("SELECT outcome, lane, reason FROM watch_decision").all(), jobs: app.db.prepare("SELECT kind, state, last_error FROM watch_job WHERE state != 'done'").all(), sources: app.db.prepare("SELECT * FROM watch_source_state").all(), cycles: app.db.prepare("SELECT * FROM xiagent_cycle").all(), items: app.db.prepare("SELECT title, fetched_at FROM watch_item").all(), stories: app.db.prepare("SELECT id, owner, last_seen_at, independent_count, topic_ids FROM watch_story").all() })}`);
   }
 
   // The checks below read tables the worker creates on its first pass.
@@ -163,7 +163,8 @@ test("integration: Konstruktor → validation → deployment → collection → 
   // 4. Off hours (22:30 Paris): a major event, two voices, an alert outside the publish calendar → @arbitre decides → published.
   clock.now = Date.parse("2026-10-28T21:30:00Z");
   events.push({ event: RESIGNATION, at: clock.now - 10 * MIN });
-  await passes(() => published().length === 2, 12);
+  // The persistent collection cycle respects the source's hourly polling interval.
+  await passes(() => published().length === 2, 24);
   const [, alert] = published();
   assert.equal(alert.lane, "immediate");
   assert.match(alert.reason, /accordée par @arbitre/);

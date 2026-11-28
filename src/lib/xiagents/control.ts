@@ -6,7 +6,7 @@ import { TopicError } from "../topics/types";
 import { prepareDraft } from "../watch/drafting";
 import { requestCycle } from "../watch/cycles";
 import { relaunchEvaluation, relaunchHeld } from "../watch/evaluate";
-import { createJobQueue, PRIORITY } from "../watch/jobs";
+import { createJobQueue } from "../watch/jobs";
 import { catchUp, finishRun, grant, startRun } from "../watch/orchestrator";
 import type { SourceStore } from "../watch/sources";
 
