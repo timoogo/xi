@@ -129,7 +129,7 @@ export function taskQueue(db: Database.Database, owner: string, agents: readonly
   const scheduled = filteredViews.filter(item => item.status === "scheduled");
   return {
     forecastAt: options.now, horizon: 200, beyond: Math.max(0, remaining.length), modelBusy: !!db.prepare("SELECT 1 FROM watch_job WHERE state='running' AND kind IN ('evaluate-story','draft-candidate','weekly-review','enrich-item') LIMIT 1").get(),
-    running: active.filter(item => item.status === "running"), pending: active.filter(item => item.status === "pending"), held, scheduled,
+    running: active.filter(item => item.status === "running"), pending: active.filter(item => item.status === "pending").sort((a, b) => (a.position ?? Number.MAX_SAFE_INTEGER) - (b.position ?? Number.MAX_SAFE_INTEGER)), held, scheduled,
     finished: history.slice(0, PAGE), more, counts: { running: active.filter(item => item.status === "running").length, pending: active.filter(item => item.status === "pending").length, held: held.length, scheduled: scheduled.length, failed: history.filter(item => item.status === "failed").length, cancelled: history.filter(item => item.status === "cancelled").length, done: history.filter(item => item.status === "done").length },
   };
 }
