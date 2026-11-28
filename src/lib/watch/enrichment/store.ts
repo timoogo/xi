@@ -62,7 +62,13 @@ export function targetPending(db: Database.Database, itemIds: string[]) {
 export function purgeEnrichment(db: Database.Database, now: number) {
   migrateEnrichment(db);
   return db.transaction(() => {
-    const links = db.prepare("DELETE FROM watch_item_enrichment WHERE NOT EXISTS (SELECT 1 FROM watch_item i WHERE i.id=watch_item_enrichment.item_id)").run().changes;
+    // The worker also drains system-agent jobs in databases that have not enabled the watch
+    // subsystem. In that case watch_item has not been migrated yet, so there cannot be stale
+    // item links to remove.
+    const hasWatchItems = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_item'").get();
+    const links = hasWatchItems
+      ? db.prepare("DELETE FROM watch_item_enrichment WHERE NOT EXISTS (SELECT 1 FROM watch_item i WHERE i.id=watch_item_enrichment.item_id)").run().changes
+      : 0;
     const records = db.prepare("DELETE FROM enrichment_record WHERE last_used_at < ?").run(now - 30 * 86_400_000).changes;
     return links + records;
   }).immediate();

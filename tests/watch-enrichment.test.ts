@@ -100,3 +100,9 @@ test("enrichment cache persists provenance data and purges only after retention"
   assert.equal(enrichmentRecord(db, target, "crossref"), null);
   db.close();
 });
+
+test("enrichment purge also works before the watch item schema is installed", () => {
+  const db = new Database(":memory:");
+  assert.equal(purgeEnrichment(db, 1_800_000_000_000), 0);
+  db.close();
+});
