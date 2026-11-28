@@ -970,3 +970,25 @@ nom d’instance, propriétaire, URL, titre, prompt, réponse LLM, justification
 éditoriale ou message d’erreur brut (serveur, modèle, exception étrangère à Ξ) n’est journalisé. Les décisions utilisent les
 statuts `accepted`, `rejected`, `held` (en attente), `drafted` et `published`, ainsi
 que les statuts de fusion, sélection et report existants.
+
+### File des tâches des ΞAgents
+
+La vue **Supervision → Tâches** (`/dashboard/supervision?view=tasks`) expose les
+tâches du compte connecté, leur type, leur état et leur ordre prévisionnel, avec
+filtres par agent, type et statut. Une tâche en cours n'est jamais interrompue
+par les actions de file. Les contrôles Monter/Descendre permettent le
+réordonnancement au clavier ; les changements sont persistés et le déplacement
+remplace une tâche uniquement dans un créneau déjà attribué au propriétaire par
+le scheduler. Les priorités et pauses sont des surcharges de file ; la
+restauration rétablit l'ordonnancement automatique.
+
+L'historique de la vue est limité aux 30 derniers jours (50 tâches par page).
+Les lignes de file résident dans la base applicative avec les baux et doivent
+être sauvegardées avec celle-ci. Les tâches terminées, échouées ou annulées sont
+conservées 30 jours. Un ancien binaire ignore les pauses et l'ordre manuel ;
+avant un retour arrière, restaurer les surcharges automatiques dans la vue des
+tâches pour éviter des pauses non reprises ou un ordre inattendu.
+
+Validation ciblée : `pnpm test:watch` couvre les actions et la persistance de la
+file ; `pnpm test:xiagents:e2e` inclut le déplacement au clavier et vérifie son
+enregistrement via l'API.

@@ -2,6 +2,7 @@ import Link from "next/link";
 import { PageHeader } from "@/components/page-header";
 import { SupervisionFilters } from "@/components/xiagents/supervision/supervision-filters";
 import { ActivityList, DayTimeline, Empty, MonthHeatmap, QueueList } from "@/components/xiagents/supervision/supervision-views";
+import { TaskQueue } from "@/components/xiagents/supervision/task-queue";
 import { getAccountStore } from "@/lib/accounts/server";
 import { getAppDatabase } from "@/lib/auth";
 import { getCurrentUser } from "@/lib/current-user";
@@ -56,6 +57,11 @@ export default async function SupervisionPage({ searchParams }: { searchParams: 
             <p className="text-xs text-muted-foreground">Vue en lecture seule : les contenus prêts sont publiés par le diffuseur central, dans les fenêtres de publication et après tous les contrôles.</p>
             {data.rows.length ? <QueueList rows={data.rows} timeZone={data.timeZone} names={names} params={params} />
               : <Empty>{data.state ? `Aucun contenu à l’état « ${QUEUE_STATE_LABELS[data.state]} »${filtered ? " pour cette sélection" : ""}.` : "La queue éditoriale est vide : aucun brouillon validé n’attend de publication."}</Empty>}
+          </section>
+          : data.view === "tasks" ? <section aria-labelledby="supervision-tasks" className="space-y-3">
+            <h2 id="supervision-tasks" className="text-lg font-bold">Tâches de mes ΞAgents</h2>
+            <TaskQueue data={data} params={params} filterState={params.state} />
+            {data.more && <Link className="inline-block text-sm underline" href={supervisionHref(params, { before: data.more })}>Voir les pages d’historique précédentes</Link>}
           </section>
           : <section aria-labelledby="supervision-activity" className="space-y-3">
             <h2 id="supervision-activity" className="text-lg font-bold">Exécutions et décisions</h2>

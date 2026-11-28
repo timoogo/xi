@@ -10,6 +10,7 @@ export { AGING_MS, BAND_WIDTH, MAX_AGING, PRIORITY, STAGE_BONUS } from "./schedu
  * and an expired lease (crashed worker) makes the job claimable again.
  */
 export type JobState = "pending" | "running" | "done" | "failed";
+export const CANCELLED_REASON = "Annulé par l’utilisateur.";
 export type Job = {
   id: string; kind: string; key: string; payload: unknown; state: JobState; priority?: number;
   runAfter: number; attempts: number; maxAttempts: number;
