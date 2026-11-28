@@ -63,6 +63,50 @@ ne comptent jamais dans le plafond ni l’intervalle réels. Elles ont leur prop
 plafond glissant `testMaxPerDay`, appliqué par l’écrivain sous le verrou (429 au
 dépassement ; une nouvelle tentative idempotente n’est pas refusée).
 
+## Autonomie de travail
+
+L’autonomie éditoriale est réglée sous `autonomy`, séparément de `watch` et de
+`autoPublish`. Les réglages effectifs suivent l’ordre natif → installation →
+compte → agent ; une borne technique d’installation ne peut pas être dépassée.
+`manual` n’initie aucune rédaction, `proactive` prépare les alertes majeures,
+et `autonomous` peut aussi préparer les candidats ordinaires et le bilan
+hebdomadaire. Les commandes explicites de collecte, d’évaluation et de
+préparation restent disponibles à tous les niveaux. `autoPublish` reste une
+autorisation distincte : un agent autonome peut préparer un brouillon privé sans
+le publier automatiquement.
+
+Les agents historiques gardent leur comportement autonome lors de l’introduction
+du réglage. La migration explicite matérialise cette compatibilité dans le
+frontmatter ; son mode par défaut est le plan à blanc. L’option `--apply` exige
+un dossier de sauvegarde neuf. Les nouveaux agents héritent de `proactive`.
+
+Chaque agent possède des cycles persistants de collecte et d’évaluation. Une
+collecte réseau reste partagée par source et propriétaire ; les curseurs,
+limites et évaluations restent propres à chaque agent. Les souvenirs des agents
+ne sont pas fusionnés. Une configuration d’autonomie illisible bloque ses
+actions automatiques, et les calendriers, permissions, pauses, politiques
+strictes de veille et contrôles réseau restent applicables.
+
+`autonomy.collectStrategy` et `autonomy.evaluationStrategy` acceptent `auto` ou
+`manual`. Les intervalles sont en secondes ; leurs planchers sont déclarés par
+`XI_AUTONOMY_MIN_COLLECT_SECONDS` (900 s), `XI_AUTONOMY_MIN_EVALUATION_SECONDS`
+(600 s) et `XI_WORKER_CADENCE_SECONDS` (600 s en production, 60 s en dev). Les
+valeurs par agent peuvent borner le volume à 1 000 articles intégrés et 200
+évaluations par cycle. Les commandes `collect` et `evaluate` posent une demande
+persistante, dédupliquée et exécutée par le worker normal.
+
+Le scheduler choisit d’abord un propriétaire par round-robin au sein de la bande
+de priorité la plus haute. Si ce propriétaire a une surcharge d’ordre manuel,
+sa tâche éligible la mieux classée occupe ce créneau ; le tour du propriétaire
+ne se perd pas. Les tâches actives restent jusqu’à résolution ; les tâches
+terminées, échouées, annulées et les journaux techniques sont conservés au plus
+30 jours. Les preuves copiées dans le vault, les décisions et les rapports ont
+leur propre conservation et ne dépendent jamais de la vie du job.
+
+Le nouvel enrichissement de sources est configuré par agent sous `enrichment`.
+Sa stratégie vaut `never` par défaut ; `fallback` et `always` sont explicites.
+L’enrichissement historique des publications conserve son comportement.
+
 ## Calendriers, orchestrateur et historique d’exécution
 
 Chaque ΞAgent déployé par le nouveau parcours possède deux calendriers
