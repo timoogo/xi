@@ -184,7 +184,7 @@ export function createPublisher({ db, accounts, sources, publications, settings,
       const inserted = db.prepare("INSERT OR IGNORE INTO watch_decision VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(...args);
       db.prepare("INSERT OR IGNORE INTO watch_decision_history VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(...args);
       return inserted;
-    })();
+    }).immediate();
     if (result.changes) editorialDecision(entry.outcome, agent.id, entry.story);
     return result;
   };
@@ -352,7 +352,7 @@ export function createPublisher({ db, accounts, sources, publications, settings,
       record: () => db.transaction(() => {
         decide(agent, { id: `published:${draftId}`, story: storyId, draft: draftId, lane, outcome: "published", reason: `Publication ${policy.visibility === "public" ? "publique" : "privée"} automatique (${lane === "immediate" ? "alerte majeure" : queue ? `queue éditoriale${data.weeklySelected ? ", bilan hebdomadaire" : ""}` : data.weeklySelected ? "bilan hebdomadaire" : "fenêtre nocturne"}).${offHours ? ` Hors calendrier de publication : publication prioritaire accordée par @arbitre (importance ${row.importance ?? "?"} ≥ seuil d’alerte ${policy.alertThreshold}, affirmations établies par plusieurs voix ou une source primaire).` : ""}`, visibility: policy.visibility });
         setCandidate(agentId, storyId, { status: "published", reason: "Publiée automatiquement." });
-      })(),
+      }).immediate(),
     });
     probe.publication = result.outcome;
     if (result.outcome === "published") return { outcome: "published", reason: "Publiée." };

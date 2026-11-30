@@ -175,7 +175,7 @@ export function collectHandler({ db, sources, fetch, now = Date.now }: { db: Dat
         db.prepare("INSERT INTO watch_fetch_log (source_id, at, outcome, http_status, items_new, items_seen, duration_ms, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
           .run(source.id, started, outcome, httpStatus, recorded.new, recorded.seen, duration, error);
         db.prepare(`DELETE FROM watch_fetch_log WHERE source_id = ? AND id NOT IN (SELECT id FROM watch_fetch_log WHERE source_id = ? ORDER BY id DESC LIMIT ${LOG_PER_SOURCE})`).run(source.id, source.id);
-      })();
+      }).immediate();
       stepOutcome({ result: { outcome, nextFetchMinutes: Math.max(0, Math.round((next - started - duration) / 60_000)), consecutiveErrors: errors } });
       return duration;
     }, { dependsOn: consumed });

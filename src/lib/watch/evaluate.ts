@@ -71,7 +71,7 @@ export function migrateWatchCandidates(db: Database.Database) {
     db.exec("DROP INDEX IF EXISTS watch_candidate_owner; ALTER TABLE watch_candidate RENAME TO watch_candidate_previous;");
     db.exec(CANDIDATE_TABLE);
     db.exec("INSERT INTO watch_candidate SELECT * FROM watch_candidate_previous; DROP TABLE watch_candidate_previous;");
-  })();
+  }).immediate();
   db.exec(CANDIDATE_TABLE);
   db.exec(`
     CREATE INDEX IF NOT EXISTS watch_candidate_owner ON watch_candidate (owner, story_id);
@@ -390,7 +390,7 @@ export function relaunchEvaluation(db: Database.Database, queue: JobQueue, agent
     store.start(agent, storyId, story.item_count, row.model ?? "");
     store.update(agent.id, storyId, { reason: "Analyse relancée manuellement.", data: { title: data(row).title } });
     queue.enqueue({ kind: "evaluate-story", key: `evaluate-story:manual:${runId}`, owner: agent.owner, payload: { agentId: agent.id, storyId, version: story.item_count, trigger: "manual" }, runAfter: now, maxAttempts: 3, priority });
-  })();
+  }).immediate();
   return { previous };
 }
 
@@ -714,7 +714,7 @@ export function evaluateHandler({ db, accounts, topics, publications, sources, l
           db.prepare("DELETE FROM watch_claim WHERE agent_id = ? AND story_id = ?").run(agentId, storyId);
           const insert = db.prepare("INSERT INTO watch_claim VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
           claims.forEach((claim, i) => insert.run(randomUUID(), agentId, storyId, i, claim.text, claim.kind, claim.attribution, claim.status, claim.reason, JSON.stringify({ quotes: claim.evidence, rejectedQuotes: claim.rejectedQuotes }), claim.independent));
-        })();
+        }).immediate();
         stepOutcome({ result: { ...countByStatus(claims), claims: claims.length, contradictionsKept: checked.contradictions.filter(entry => entry.kept).length, level: stages.verification.level } });
         // These reasons are fixed templates (verificationOutcome), never model text.
         if (stages.verification.level === "unsupported") { stepOutcome({ state: "refused", reason: stages.verification.reason }); return finish("rejected", stages.verification.reason); }

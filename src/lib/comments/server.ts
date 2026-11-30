@@ -137,7 +137,7 @@ export async function addComment(publication: string, owner: string, author: str
     database.prepare("INSERT INTO xi_agent_sequence VALUES (?, 10)").run(id);
     database.prepare("INSERT INTO xi_comment_sequence VALUES (?, ?)").run(id, id);
     addCommentTopics(database, id, parentId, owner, body);
-  })();
+  }).immediate();
   for (const row of database.prepare("SELECT * FROM xi_comment_topic WHERE source_id = ? AND comment_id = ? AND state = 'pending'").all(id, id) as TopicLink[]) void requestTopic(row);
   const comment = database.prepare("SELECT * FROM xi_comment WHERE id = ?").get(id) as Comment;
   await enqueue(comment);

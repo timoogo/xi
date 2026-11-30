@@ -75,7 +75,7 @@ export function createAccountStore({ vault, db, topics, beforeStep }: { vault: V
       db.exec("DELETE FROM editorial_account_index");
       const insert = db.prepare("INSERT INTO editorial_account_index VALUES (?, ?, ?)");
       for (const { account } of entries) insert.run(account.id, account.handle, JSON.stringify(account));
-    })();
+    }).immediate();
   }
   async function presets(): Promise<Preset[]> {
     let custom: Preset[] = [];

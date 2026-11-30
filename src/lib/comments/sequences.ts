@@ -18,7 +18,7 @@ export function migrateSequences(db: Database.Database) {
         SELECT l.comment_id, c.id FROM lineage l JOIN xi_comment c ON c.id = l.parent WHERE c.agent IS NULL;
       UPDATE xi_agent_sequence SET allowance = max(allowance, COALESCE((SELECT allowance FROM xi_comment_chain WHERE root = xi_agent_sequence.id), 10))
         WHERE id IN (SELECT root FROM xi_comment_chain);`);
-  })();
+  }).immediate();
 }
 type Parent = { id: string; publication: string; root: string; owner: string };
 /** One waiting reply per (parent, agent), whatever the number of calls: the mention row is the idempotency key. */
@@ -33,7 +33,7 @@ export function queueMentions(db: Database.Database, parent: Parent, agents: { i
       onQueued(id); queued.push(id);
     }
     return queued;
-  })();
+  }).immediate();
 }
 const used = (db: Database.Database, sequence: string) => (db.prepare(`SELECT count(*) AS n FROM xi_comment c JOIN xi_comment_sequence s ON s.comment_id = c.id JOIN xi_comment p ON p.id = c.parent
   WHERE s.sequence_id = ? AND p.agent IS NOT NULL AND c.state IN ('running', 'done', 'error')`).get(sequence) as { n: number }).n;
@@ -46,7 +46,7 @@ export function extendSequence(db: Database.Database, publication: string, seque
     if (!waiting || !row || used(db, sequence) < row.allowance) return false;
     db.prepare("UPDATE xi_agent_sequence SET allowance = allowance + 10 WHERE id = ?").run(sequence);
     return true;
-  })();
+  }).immediate();
 }
 export function reserveSequence(db: Database.Database, sequence: string): string[] {
   return db.transaction(() => {
@@ -58,5 +58,5 @@ export function reserveSequence(db: Database.Database, sequence: string): string
     const chosen = waiting.filter(item => item.parent_agent === null || available-- > 0);
     for (const item of chosen) db.prepare("UPDATE xi_comment SET state = 'running' WHERE id = ? AND state = 'waiting'").run(item.id);
     return chosen.map(item => item.id);
-  })();
+  }).immediate();
 }

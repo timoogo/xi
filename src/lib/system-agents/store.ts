@@ -84,7 +84,7 @@ export function createSystemAgentStore({ vault, db, now = () => new Date() }: { 
       db.exec("DELETE FROM system_agent");
       const insert = db.prepare("INSERT INTO system_agent (kind, id, handle, data) VALUES (?, ?, ?, ?)");
       for (const agent of agents) insert.run(agent.kind, agent.id, agent.handle, JSON.stringify(agent));
-    })();
+    }).immediate();
   }
 
   /** Under the lock: creates missing files with the registry defaults, validates the others, refreshes the projection. */

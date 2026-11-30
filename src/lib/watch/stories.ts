@@ -184,7 +184,7 @@ export function recordEntries(db: Database.Database, { owner, source, entries, n
     }
     for (const story of touched) refreshStory(db, story, now);
     return result;
-  })();
+  }).immediate();
 }
 
 /** Same event recognized later (local model): `from`'s items join `into`, which is recomputed. */
@@ -193,7 +193,7 @@ export function mergeStories(db: Database.Database, into: string, from: string, 
     db.prepare("UPDATE watch_item SET story_id = ? WHERE story_id = ?").run(into, from);
     db.prepare("DELETE FROM watch_story WHERE id = ?").run(from);
     refreshStory(db, into, now);
-  })();
+  }).immediate();
 }
 
 function refreshStory(db: Database.Database, story: string, now: number) {
@@ -227,5 +227,5 @@ export function purgeItems(db: Database.Database, now: number, maxAgeMs = 30 * 8
     const items = db.prepare(`DELETE FROM watch_item WHERE fetched_at < ? ${safe}`).run(before).changes;
     db.prepare(`DELETE FROM watch_story WHERE NOT EXISTS (SELECT 1 FROM watch_item i WHERE i.story_id = watch_story.id)${hasCandidates ? " AND NOT EXISTS (SELECT 1 FROM watch_candidate c WHERE c.story_id=watch_story.id AND c.owner=watch_story.owner)" : ""}`).run();
     return items;
-  })();
+  }).immediate();
 }

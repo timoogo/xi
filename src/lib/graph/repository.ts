@@ -152,7 +152,7 @@ export function createGraphRepository({ vault, db, publications }: { vault: Vaul
       db.transaction(() => {
         dropIndexTables(db);
         migrateGraphIndex(db);
-      })();
+      }).immediate();
       invalid.clear();
       structure = null;
       graphs.clear();

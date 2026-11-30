@@ -131,7 +131,7 @@ export function createConversationStore(db: Database.Database, now: () => number
   /** Back to undecided (an accepted proposal whose application is final is never reset: see the service). */
   function undecide(sessionId: string, proposalIds: string[]) {
     const remove = db.prepare("DELETE FROM konstruktor_decision WHERE session_id = ? AND proposal_id = ?");
-    db.transaction(() => { for (const id of proposalIds) remove.run(sessionId, id); })();
+    db.transaction(() => { for (const id of proposalIds) remove.run(sessionId, id); }).immediate();
   }
 
   /** The owner's unfinished preview of the session (choices and edits only: never a configuration). */

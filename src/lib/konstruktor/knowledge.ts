@@ -135,7 +135,7 @@ export const KNOWLEDGE_TASK: SystemTask<z.infer<typeof schema>> = {
           summary: `${resolved.size} concepts (${reused} réutilisés, ${created} créés), ${validated} relations validées, ${proposed} proposées ; ${kept} décisions humaines conservées.`,
           sources: publication.sources.map(source => ({ title: source.title, url: source.url, publisher: source.publisher, claims: source.claims ?? [] })),
         } });
-      })();
+      }).immediate();
     }, { dependsOn: ["load", "resolve", "relations"], outcome: () => ({ result: { reportSaved: true, concepts: resolved.size } }) });
     log("info", `Terminé : ${resolved.size} concepts (${reused} réutilisés, ${created} créés, ${ignored} ignorés), ${validated} relations validées automatiquement, ${proposed} proposées, ${kept} décisions humaines conservées.`);
     return { outcome: "done", concepts: resolved.size, reused, created, ignored, relations: proposed + validated, validated, kept };

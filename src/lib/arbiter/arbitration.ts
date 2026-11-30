@@ -161,7 +161,7 @@ export function createArbitration({ db, systemAgents, now = Date.now }: { db: Da
         .run(id, agent.owner, agent.id, data.story.id, data.story.version, draftId, data.story.title, JSON.stringify(data), follower, status, reason, now() + ARBITRATION_TIMEOUT, now(), now()).changes === 1;
       // Another process may have mentioned it first: its task is the only one (same key anyway).
       if (inserted && status === "pending") enqueueSystemTask(store.queue, { agentId: arbiter!.id, kind: ARBITER_KIND, task: "decide", owner: agent.owner, requestId: id, input: { requestId: id }, trigger: "major-event" });
-    })();
+    }).immediate();
     return store.get(id)!;
   }
 

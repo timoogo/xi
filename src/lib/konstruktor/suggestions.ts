@@ -247,7 +247,7 @@ export function createSuggestionStore(db: Database.Database, now: () => number =
     const rows = db.prepare<[string], { id: string; fingerprint: string }>("SELECT id, fingerprint FROM konstruktor_suggestion WHERE owner = ? AND obsolete_at IS NULL").all(owner);
     const gone = rows.filter(row => !current.includes(row.fingerprint));
     const mark = db.prepare("UPDATE konstruktor_suggestion SET obsolete_at = ?, updated_at = ? WHERE id = ?");
-    db.transaction(() => { for (const row of gone) mark.run(now(), now(), row.id); })();
+    db.transaction(() => { for (const row of gone) mark.run(now(), now(), row.id); }).immediate();
     return gone.length;
   }
   const list = (owner: string) => db.prepare<[string], SuggestionRow>("SELECT * FROM konstruktor_suggestion WHERE owner = ? ORDER BY created_at DESC, rowid DESC LIMIT 200").all(owner).map(toSuggestion);

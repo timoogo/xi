@@ -228,3 +228,29 @@ Une écriture extérieure au vault (Obsidian, un script) est indexée par
 l’observateur de fichiers. Elle est prise en compte même si elle survient
 pendant une réconciliation complète : l’invalidation attend la fin du scan en
 cours, puis en relance un.
+
+### Accès concurrents à SQLite
+
+Le serveur, le worker et les scripts de maintenance ouvrent chacun leur propre
+connexion à la même base, en mode WAL avec `busy_timeout = 5000`. Dans un même
+processus, une seule connexion est partagée (`getAppDatabase()`), et
+better-sqlite3 est synchrone : la contention n’existe qu’entre processus.
+
+**Toute transaction qui écrit est IMMEDIATE** :
+`db.transaction(fn).immediate()`, ou `t.immediate(…)` pour une transaction
+nommée. Une transaction DEFERRED qui lit avant d’écrire ne peut pas promouvoir
+son verrou de lecture pendant qu’une autre connexion écrit : SQLite échoue
+alors aussitôt avec `SQLITE_BUSY`, sans attendre `busy_timeout`. Une
+transaction IMMEDIATE prend le verrou d’écriture dès son ouverture et attend
+donc l’autre écrivain. `.deferred()` est réservé aux transactions en lecture
+seule.
+
+- La règle ESLint `no-restricted-syntax` (`eslint.config.mjs`) refuse
+  `db.transaction(fn)()` sans mode dans `src/` et `scripts/`. Elle ne voit pas
+  l’appel sans mode d’une transaction nommée (`const t = db.transaction(fn);
+  t()`) : appeler `t.immediate(…)`.
+- Les lectures de fichiers et autres travaux longs restent hors de la
+  transaction, qui garde le verrou d’écriture le moins longtemps possible.
+- `tests/sqlite-concurrency.test.ts` fait tenir le verrou d’écriture par une
+  autre connexion, sur un autre thread, et vérifie que la réconciliation des
+  publications, l’indexation et la collecte attendent au lieu d’échouer.

@@ -119,7 +119,7 @@ export function createTopicStore({ vault, db, analyzer = deterministicAnalyzer, 
     db.transaction(() => {
       db.exec("DELETE FROM topic_routing");
       for (const topic of topics) if (topic.parentId) db.prepare("INSERT INTO topic_routing VALUES (?, ?)").run(topic.parentId, topic.id);
-    })();
+    }).immediate();
   }
   function index(topics: Topic[], routing = true) {
     validateTopics(topics);
@@ -130,7 +130,7 @@ export function createTopicStore({ vault, db, analyzer = deterministicAnalyzer, 
         for (const tag of [topic.tag, ...topic.aliases]) db.prepare("INSERT INTO topic_tag VALUES (?, ?)").run(tag, topic.id);
       }
       if (routing) refreshRouting(topics);
-    })();
+    }).immediate();
   }
   async function list() { return exclusive(async () => { const topics = await all(); index(topics); return topics; }); }
   async function saveRun(run: Run) { await writeAtomic(join(privateDir, `${run.id}.md`), encode(run)); }
