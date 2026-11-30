@@ -21,7 +21,8 @@ import { publicationGate } from "./schedule";
 import { isOfficialUrl, type SourceStore } from "./sources";
 import { EVENT_THRESHOLD, eventSimilarity, mergeStories, migrateWatchItems, signature, tokens } from "./stories";
 import { itemCarriers, trustResolver, type Trust } from "./trust";
-import type { Handler } from "./worker";
+import { step, stepLog, stepOutcome } from "./steps";
+import type { Handler, HandlerResult } from "./worker";
 
 /**
  * Editorial candidates: one per agent and story, evaluated in stages by the local model
@@ -437,30 +438,58 @@ function pick<T extends { lineage: number }>(items: T[]) {
 }
 const render = (sources: EvidenceSource[]) => sources.map(source => `[${source.label}] ${source.publisher}${source.official ? " (publication officielle de l’institution)" : ""}\nTitre : ${source.title}\nTexte : ${source.text}`).join("\n\n");
 
+/** Claim statuses as step result keys (counts only). */
+const statusKey = (status: string) => status.replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
+const countByStatus = (claims: { status: string }[]) => {
+  const counts: Record<string, number> = {};
+  for (const claim of claims) counts[statusKey(claim.status)] = (counts[statusKey(claim.status)] ?? 0) + 1;
+  return counts;
+};
+
 export function evaluateHandler({ db, accounts, topics, publications, sources, llm, now = Date.now }: {
   db: Database.Database; accounts: AccountStore; topics: TopicStore; publications: PublicationStore; sources: SourceStore; llm: BindLLM; now?: () => number;
 }): Handler {
   const store = candidates(db, now);
   return async job => {
     const { agentId, storyId, version, recheck } = job.payload as { agentId: string; storyId: string; version: number; recheck?: boolean };
-    const agents = await accounts.watchAgents();
-    const agent = runningAgents(agents).find(item => item.id === agentId);
-    if (!agent) return { status: "done", result: { outcome: "skipped", reason: "not-running" } };
-    const story = db.prepare<[string, string], { id: string; title: string; item_count: number; first_seen_at: number }>("SELECT id, title, item_count, first_seen_at FROM watch_story WHERE id = ? AND owner = ?").get(storyId, agent.owner);
-    if (!story) return { status: "done", result: { outcome: "skipped", reason: "story-missing" } };
-    if (story.item_count !== version) return { status: "done", result: { outcome: "skipped", reason: "outdated" } };
-    let row = store.get(agentId, storyId);
-    if (row && row.story_version === version && row.status !== "evaluating") {
-      // A trust change (trust.ts) replays the stored stages; drafted, published or merged candidates are never re-opened, nor one being drafted.
-      const stored = data(row);
-      const reopen = recheck && !stored.draft && (row.status === "held" || row.status === "accepted" || (row.status === "rejected" && !!stored.extraction))
-        && !db.prepare("SELECT 1 FROM watch_job WHERE kind = 'draft-candidate' AND state IN ('pending', 'running') AND json_extract(payload, '$.agentId') = ? AND json_extract(payload, '$.storyId') = ?").get(agentId, storyId);
-      if (!reopen) return { status: "done", result: { outcome: "already-evaluated", status: row.status } };
-      store.update(agentId, storyId, { status: "evaluating", lane: null, importance: null, reason: "Réévaluation après une décision de confiance." });
-      row = store.get(agentId, storyId)!;
-    }
+    let agents!: WatchAgent[];
+    let agent!: WatchAgent;
+    let story!: { id: string; title: string; item_count: number; first_seen_at: number };
+    let row = null as ReturnType<typeof store.get>;
+    const refuse = (reason: string, code: string, result: HandlerResult) => { stepOutcome({ state: "refused", reason, result: { code } }); return result; };
+    const exit = await step("guards", "Contrôles préalables", async (): Promise<HandlerResult | null> => {
+      agents = await accounts.watchAgents();
+      const running = runningAgents(agents).find(item => item.id === agentId);
+      if (!running) return refuse("ΞAgent arrêté ou introuvable : évaluation sans suite.", "not-running", { status: "done", result: { outcome: "skipped", reason: "not-running" } });
+      agent = running;
+      const found = db.prepare<[string, string], { id: string; title: string; item_count: number; first_seen_at: number }>("SELECT id, title, item_count, first_seen_at FROM watch_story WHERE id = ? AND owner = ?").get(storyId, agent.owner);
+      if (!found) return refuse("Actualité introuvable pour ce propriétaire.", "story-missing", { status: "done", result: { outcome: "skipped", reason: "story-missing" } });
+      story = found;
+      if (story.item_count !== version) return refuse("L’actualité a changé depuis la demande : version périmée, une évaluation plus récente suivra.", "outdated", { status: "done", result: { outcome: "skipped", reason: "outdated" } });
+      row = store.get(agentId, storyId);
+      if (row && row.story_version === version && row.status !== "evaluating") {
+        // A trust change (trust.ts) replays the stored stages; drafted, published or merged candidates are never re-opened, nor one being drafted.
+        const stored = data(row);
+        const reopen = recheck && !stored.draft && (row.status === "held" || row.status === "accepted" || (row.status === "rejected" && !!stored.extraction))
+          && !db.prepare("SELECT 1 FROM watch_job WHERE kind = 'draft-candidate' AND state IN ('pending', 'running') AND json_extract(payload, '$.agentId') = ? AND json_extract(payload, '$.storyId') = ?").get(agentId, storyId);
+        if (!reopen) {
+          stepOutcome({ state: "refused", reason: "Cette version de l’actualité est déjà évaluée.", result: { code: "already-evaluated", status: row.status } });
+          return { status: "done", result: { outcome: "already-evaluated", status: row.status } };
+        }
+        store.update(agentId, storyId, { status: "evaluating", lane: null, importance: null, reason: "Réévaluation après une décision de confiance." });
+        row = store.get(agentId, storyId)!;
+        stepLog("Réévaluation après une décision de confiance.");
+      }
+      stepOutcome({ result: { version, resumed: !!row && row.story_version === version } });
+      return null;
+    });
+    if (exit) return exit;
     // The agent's own resolution (agent → global → error); a problem waits visibly, never falls back.
-    const binding = bindSafely(llm, agent);
+    const binding = await step("binding", "Résolution du modèle", () => {
+      const bound = bindSafely(llm, agent);
+      if (!bound.ok) stepOutcome({ state: "waiting", reason: "Modèle local non configuré ou invalide pour ce ΞAgent : évaluation reportée.", result: { code: bound.code } });
+      return bound;
+    }, { dependsOn: ["guards"] });
     if (!binding.ok) {
       if (row && row.story_version === version) store.update(agentId, storyId, { reason: `En attente de configuration du modèle : ${binding.message}` });
       return { status: "wait", until: new Date(now() + HOUR), reason: `Configuration du modèle (${binding.code}) : ${binding.message}` };
@@ -471,7 +500,8 @@ export function evaluateHandler({ db, accounts, topics, publications, sources, l
     if (!row || row.story_version !== version) { store.start(agent, storyId, version, model); row = store.get(agentId, storyId)!; }
     // A resumed evaluation records the model that continues it.
     else if (row.model !== model) store.update(agentId, storyId, { model });
-    const stages = data(row);
+    const current = row;
+    const stages = data(current);
     stages.title = story.title;
     const save = (stage: string, fields: Partial<Omit<CandidateRow, "data">> = {}) => store.update(agentId, storyId, { ...fields, stage, data: stages });
     const finish = (status: "rejected" | "held" | "accepted" | "merged", reason: string, fields: Partial<Omit<CandidateRow, "data">> = {}) => {
@@ -482,168 +512,242 @@ export function evaluateHandler({ db, accounts, topics, publications, sources, l
     const describe = describeLLM(resolved);
 
     try {
-      const trust = await trustResolver(db, sources, agent.owner);
-      let enrichment: EnrichmentSettings = { strategy: "never", providers: { page: true, crossref: true, europepmc: true } };
-      try {
-        const layer = await accounts.agentConfig(agent.owner, agent.id, enrichmentDomain);
-        const resolvedEnrichment = resolveSettings(enrichmentDomain, { env: process.env, account: accountConfig(db, agent.owner, enrichmentDomain), agent: layer });
-        if (resolvedEnrichment.ok) enrichment = resolvedEnrichment.values;
-      } catch { /* Invalid enrichment settings fail closed; feed evaluation remains available. */ }
-      const items = db.prepare<[string], ItemRow>("SELECT id, title, summary, author, publisher, lineage, source_id, url, published_at, fetched_at FROM watch_item WHERE story_id = ? ORDER BY lineage, coalesce(published_at, fetched_at)").all(storyId);
-      const carriers = itemCarriers(db, items.map(item => item.id));
-      // Denied articles are never shown: before the topic is retained, global and agent decisions apply; then the retained topic's too.
-      const evidenceFor = (topicId: string | null): EvidenceSource[] => pick(items.map(item => ({ ...item, trust: trust.item(carriers.get(item.id) ?? [item.source_id], agentId, topicId) })).filter(item => item.trust !== "denied"))
-        .map((item, i) => {
-          const url = trust.catalog.get(item.source_id)?.url;
-          const feedText = articleBody(clip(item.summary, 1_500), item.author);
-          const enriched = enrichment.strategy === "never" ? null : itemEnrichments(db, item.id)
-            .filter(record => record.status === "done" && enrichment.providers[record.provider] !== false)
-            .flatMap(record => record.fields.filter(field => (field.name === "abstract" || field.name === "description") && usableText(item.title, field.value).usable)
-              .map(field => ({ text: field.value.slice(0, 1_500), origin: { provider: record.provider, targetKind: record.target.kind, targetKey: record.target.key, recordId: record.id, sourceUrl: record.sourceUrl ?? item.url, retrievedAt: record.retrievedAt ?? now() } }))) [0] ?? null;
-          const feedUsable = usableText(item.title, feedText).usable;
-          const useEnriched = !!enriched && (enrichment.strategy === "always" || !feedUsable);
-          const text = useEnriched
-            ? `${enrichment.strategy === "always" && feedText ? `Texte du flux :\n${feedText}\n\n` : ""}Résumé — ${enriched.origin.provider} (${enriched.origin.provider === "page" ? "source primaire" : "registre"}) :\n${enriched.text}`
-            : feedText;
-          return {
-            label: `I${i + 1}`, itemId: item.id, publisher: item.publisher, lineage: item.lineage, url: item.url, trust: item.trust,
-            official: isOfficialUrl(item.url) || (!!url && isOfficialUrl(url)),
-            title: item.title, text, feedText: useEnriched && enrichment.strategy === "always" ? feedText : text,
-            ...(useEnriched ? { enrichedText: enriched!.text, enrichedOrigin: enriched!.origin } : {}),
-          };
-        });
+      let items!: ItemRow[];
+      let evidenceFor!: (topicId: string | null) => EvidenceSource[];
+      let screening!: EvidenceSource[];
+      let usableScreening!: EvidenceSource[];
       const describeSources = (list: EvidenceSource[]) => list.map(({ itemId, publisher, url, lineage, official, trust }) => ({ itemId, publisher, url, lineage, official, trust }));
       const previousSources = stages.sources?.map(source => source.itemId);
-      const screening = evidenceFor(null);
-      stages.sources = describeSources(screening);
-      if (!screening.length) return finish("held", "Aucune source utilisable : toutes les sources de cette actualité sont refusées pour ce ΞAgent.");
-      const usableScreening = screening.filter(source => usableText(source.title, source.text).usable);
-      const mustAwaitEnrichment = enrichment.strategy === "always";
-      if (!usableScreening.length || mustAwaitEnrichment && targetPending(db, items.map(item => item.id))) {
-        const elapsed = now() - story.first_seen_at;
-        if (targetPending(db, items.map(item => item.id)) && elapsed < 30 * MINUTE) {
-          const itemIds = items.map(item => item.id);
-          return { status: "wait", until: new Date(now() + 60_000), reason: "En attente du contenu enrichi.", ready: () => !targetPending(db, itemIds) };
+      const gated = await step("evidence", "Préparation des sources", async (): Promise<HandlerResult | null> => {
+        const trust = await trustResolver(db, sources, agent.owner);
+        let enrichment: EnrichmentSettings = { strategy: "never", providers: { page: true, crossref: true, europepmc: true } };
+        try {
+          const layer = await accounts.agentConfig(agent.owner, agent.id, enrichmentDomain);
+          const resolvedEnrichment = resolveSettings(enrichmentDomain, { env: process.env, account: accountConfig(db, agent.owner, enrichmentDomain), agent: layer });
+          if (resolvedEnrichment.ok) enrichment = resolvedEnrichment.values;
+        } catch { /* Invalid enrichment settings fail closed; feed evaluation remains available. */ }
+        items = db.prepare<[string], ItemRow>("SELECT id, title, summary, author, publisher, lineage, source_id, url, published_at, fetched_at FROM watch_item WHERE story_id = ? ORDER BY lineage, coalesce(published_at, fetched_at)").all(storyId);
+        const carriers = itemCarriers(db, items.map(item => item.id));
+        // Denied articles are never shown: before the topic is retained, global and agent decisions apply; then the retained topic's too.
+        evidenceFor = (topicId: string | null): EvidenceSource[] => pick(items.map(item => ({ ...item, trust: trust.item(carriers.get(item.id) ?? [item.source_id], agentId, topicId) })).filter(item => item.trust !== "denied"))
+          .map((item, i) => {
+            const url = trust.catalog.get(item.source_id)?.url;
+            const feedText = articleBody(clip(item.summary, 1_500), item.author);
+            const enriched = enrichment.strategy === "never" ? null : itemEnrichments(db, item.id)
+              .filter(record => record.status === "done" && enrichment.providers[record.provider] !== false)
+              .flatMap(record => record.fields.filter(field => (field.name === "abstract" || field.name === "description") && usableText(item.title, field.value).usable)
+                .map(field => ({ text: field.value.slice(0, 1_500), origin: { provider: record.provider, targetKind: record.target.kind, targetKey: record.target.key, recordId: record.id, sourceUrl: record.sourceUrl ?? item.url, retrievedAt: record.retrievedAt ?? now() } }))) [0] ?? null;
+            const feedUsable = usableText(item.title, feedText).usable;
+            const useEnriched = !!enriched && (enrichment.strategy === "always" || !feedUsable);
+            const text = useEnriched
+              ? `${enrichment.strategy === "always" && feedText ? `Texte du flux :\n${feedText}\n\n` : ""}Résumé — ${enriched.origin.provider} (${enriched.origin.provider === "page" ? "source primaire" : "registre"}) :\n${enriched.text}`
+              : feedText;
+            return {
+              label: `I${i + 1}`, itemId: item.id, publisher: item.publisher, lineage: item.lineage, url: item.url, trust: item.trust,
+              official: isOfficialUrl(item.url) || (!!url && isOfficialUrl(url)),
+              title: item.title, text, feedText: useEnriched && enrichment.strategy === "always" ? feedText : text,
+              ...(useEnriched ? { enrichedText: enriched!.text, enrichedOrigin: enriched!.origin } : {}),
+            };
+          });
+        screening = evidenceFor(null);
+        stages.sources = describeSources(screening);
+        usableScreening = screening.filter(source => usableText(source.title, source.text).usable);
+        stepOutcome({ result: { items: items.length, sources: screening.length, usable: usableScreening.length, enriched: screening.filter(source => source.enrichedOrigin).length, strategy: enrichment.strategy } });
+        if (!screening.length) {
+          stepOutcome({ state: "refused", reason: "Aucune source utilisable : toutes les sources de cette actualité sont refusées pour ce ΞAgent." });
+          return finish("held", "Aucune source utilisable : toutes les sources de cette actualité sont refusées pour ce ΞAgent.");
         }
-        stages.contentGate = { code: usableScreening.length ? "enrichment-timeout" : "too-short", checkedAt: now() };
-        return finish("held", "Aucun contenu exploitable : aucun résumé de flux ou enrichi ne satisfait les seuils de contenu.");
-      }
+        const mustAwaitEnrichment = enrichment.strategy === "always";
+        if (!usableScreening.length || mustAwaitEnrichment && targetPending(db, items.map(item => item.id))) {
+          const elapsed = now() - story.first_seen_at;
+          if (targetPending(db, items.map(item => item.id)) && elapsed < 30 * MINUTE) {
+            const itemIds = items.map(item => item.id);
+            stepOutcome({ state: "waiting", reason: "En attente du contenu enrichi des sources." });
+            return { status: "wait", until: new Date(now() + 60_000), reason: "En attente du contenu enrichi.", ready: () => !targetPending(db, itemIds) };
+          }
+          stages.contentGate = { code: usableScreening.length ? "enrichment-timeout" : "too-short", checkedAt: now() };
+          stepOutcome({ state: "refused", reason: "Aucun contenu exploitable : aucun résumé de flux ou enrichi ne satisfait les seuils de contenu.", result: { contentGate: stages.contentGate.code } });
+          return finish("held", "Aucun contenu exploitable : aucun résumé de flux ou enrichi ne satisfait les seuils de contenu.");
+        }
+        return null;
+      }, { dependsOn: ["guards"] });
+      if (gated) return gated;
 
       // 1. Relevance to the agent's scope; one topic only.
-      const catalog = await topics.list();
-      const agentTopics = [agent.primaryTopicId, ...agent.secondaryTopicIds].map(id => catalog.find(topic => topic.id === id)).filter(topic => !!topic);
-      if (!stages.relevance) {
-        const answer = await ask("relevance", `${agent.profile?.perimeter ? `Périmètre éditorial défini par le propriétaire : ${agent.profile.perimeter}\n\n` : ""}Périmètre du ΞAgent (un topic par ligne) :\n${agentTopics.map((topic, i) => `[T${i + 1}] ${topic.tag} — ${topic.name} : ${topic.scope}`).join("\n")}\n\nActualité :\n${render(usableScreening)}\n\nÉvalue l’adéquation de cette actualité au périmètre (pas sa popularité). Choisis au plus UN topic, celui qui correspond le mieux ; signale les aspects hors périmètre.\nFormat : {"relevant": booléen, "score": nombre de 0 à 1, "topic": "T1" ou null, "justification": "…", "outOfScope": ["…"]}`, relevanceSchema);
-        const index = answer.topic && /^T\d+$/.test(answer.topic) ? Number(answer.topic.slice(1)) - 1 : -1;
-        stages.relevance = { ...answer, topicId: agentTopics[index]?.id ?? null };
-        save("merge", { relevance: answer.score, topic_id: stages.relevance.topicId });
-      }
-      const relevance = stages.relevance;
+      const relevance = await step("relevance", "Analyse de pertinence", async () => {
+        const catalog = await topics.list();
+        const agentTopics = [agent.primaryTopicId, ...agent.secondaryTopicIds].map(id => catalog.find(topic => topic.id === id)).filter(topic => !!topic);
+        if (!stages.relevance) {
+          const answer = await ask("relevance", `${agent.profile?.perimeter ? `Périmètre éditorial défini par le propriétaire : ${agent.profile.perimeter}\n\n` : ""}Périmètre du ΞAgent (un topic par ligne) :\n${agentTopics.map((topic, i) => `[T${i + 1}] ${topic.tag} — ${topic.name} : ${topic.scope}`).join("\n")}\n\nActualité :\n${render(usableScreening)}\n\nÉvalue l’adéquation de cette actualité au périmètre (pas sa popularité). Choisis au plus UN topic, celui qui correspond le mieux ; signale les aspects hors périmètre.\nFormat : {"relevant": booléen, "score": nombre de 0 à 1, "topic": "T1" ou null, "justification": "…", "outOfScope": ["…"]}`, relevanceSchema);
+          const index = answer.topic && /^T\d+$/.test(answer.topic) ? Number(answer.topic.slice(1)) - 1 : -1;
+          stages.relevance = { ...answer, topicId: agentTopics[index]?.id ?? null };
+          save("merge", { relevance: answer.score, topic_id: stages.relevance.topicId });
+        } else stepOutcome({ state: "skipped", reason: "Résultat de pertinence réutilisé (reprise)." });
+        const value = stages.relevance;
+        stepOutcome({ result: { score: value.score, relevant: value.relevant, topicId: value.topicId, topics: agentTopics.length } });
+        if (!value.relevant || value.score < RELEVANCE_MIN || !value.topicId) stepOutcome({ state: "refused", reason: `Hors périmètre du ΞAgent (pertinence ${value.score}, seuil ${RELEVANCE_MIN}).` });
+        return value;
+      }, { dependsOn: ["evidence"] });
       if (!relevance.relevant || relevance.score < RELEVANCE_MIN || !relevance.topicId) {
         return finish("rejected", `Hors périmètre (pertinence ${relevance.score}) : ${relevance.justification}`);
       }
 
       // 2. Same event described in other words: near-miss stories are checked by the model.
       if (!stages.merge) {
-        const own = items.map(item => signature(item.title, item.summary));
-        const others = db.prepare<[string, string, number], { id: string; title: string; first_seen_at: number }>("SELECT id, title, first_seen_at FROM watch_story WHERE owner = ? AND id != ? AND last_seen_at >= ?").all(agent.owner, storyId, now() - RECENT_MS);
-        const near = others.map(other => {
-          const theirs = db.prepare<[string], { title: string; summary: string }>("SELECT title, summary FROM watch_item WHERE story_id = ? LIMIT 20").all(other.id);
-          const score = Math.max(0, ...own.flatMap(a => theirs.map(b => eventSimilarity(a, signature(b.title, b.summary)))));
-          return { ...other, score, texts: theirs };
-        }).filter(other => other.score >= 0.12 && other.score < EVENT_THRESHOLD).sort((a, b) => b.score - a.score).slice(0, 3);
-        // Recorded only once answered: an interruption before the answer re-asks on resume.
-        if (near.length) {
-          const answer = await ask("merge", `Actualité A :\n${render(screening)}\n\nActualités récentes :\n${near.map((other, i) => `[S${i + 1}] ${other.texts.slice(0, 3).map(text => `${text.title} — ${clip(text.summary, 300)}`).join(" | ")}`).join("\n")}\n\nL’actualité A décrit-elle exactement le même événement (même décision, même incident, même annonce) qu’une des actualités S, et pas seulement le même thème ?\nFormat : {"sameEvent": "S1" ou null, "justification": "…"}`, mergeSchema);
-          const match = answer.sameEvent && /^S\d+$/.test(answer.sameEvent) ? near[Number(answer.sameEvent.slice(1)) - 1] : undefined;
-          stages.merge = { checked: near.map(other => other.id), into: match?.id ?? null, justification: answer.justification };
-          if (match) {
-            // The earlier story is kept; the surviving story is re-evaluated by the next pass (it grew).
-            const [keep, drop] = match.first_seen_at <= story.first_seen_at ? [match.id, storyId] : [storyId, match.id];
-            mergeStories(db, keep, drop, now());
-            db.prepare("UPDATE watch_candidate SET status = 'merged', stage = 'done', related_story_id = ?, reason = ?, updated_at = ? WHERE story_id = ? AND owner = ?")
-              .run(keep, `Même événement qu’une autre actualité, fusionnées : ${answer.justification}`, now(), drop, agent.owner);
-            if (drop === storyId) return { status: "done", result: { outcome: "merged", into: keep } };
-            store.update(agentId, storyId, { stage: "merge", data: stages });
-            return { status: "done", result: { outcome: "merged", absorbed: drop } };
+        const merged = await step("merge", "Détection d’un même événement", async (): Promise<HandlerResult | null> => {
+          const own = items.map(item => signature(item.title, item.summary));
+          const others = db.prepare<[string, string, number], { id: string; title: string; first_seen_at: number }>("SELECT id, title, first_seen_at FROM watch_story WHERE owner = ? AND id != ? AND last_seen_at >= ?").all(agent.owner, storyId, now() - RECENT_MS);
+          const near = others.map(other => {
+            const theirs = db.prepare<[string], { title: string; summary: string }>("SELECT title, summary FROM watch_item WHERE story_id = ? LIMIT 20").all(other.id);
+            const score = Math.max(0, ...own.flatMap(a => theirs.map(b => eventSimilarity(a, signature(b.title, b.summary)))));
+            return { ...other, score, texts: theirs };
+          }).filter(other => other.score >= 0.12 && other.score < EVENT_THRESHOLD).sort((a, b) => b.score - a.score).slice(0, 3);
+          stepOutcome({ result: { near: near.length, merged: false } });
+          // Recorded only once answered: an interruption before the answer re-asks on resume.
+          if (near.length) {
+            const answer = await ask("merge", `Actualité A :\n${render(screening)}\n\nActualités récentes :\n${near.map((other, i) => `[S${i + 1}] ${other.texts.slice(0, 3).map(text => `${text.title} — ${clip(text.summary, 300)}`).join(" | ")}`).join("\n")}\n\nL’actualité A décrit-elle exactement le même événement (même décision, même incident, même annonce) qu’une des actualités S, et pas seulement le même thème ?\nFormat : {"sameEvent": "S1" ou null, "justification": "…"}`, mergeSchema);
+            const match = answer.sameEvent && /^S\d+$/.test(answer.sameEvent) ? near[Number(answer.sameEvent.slice(1)) - 1] : undefined;
+            stages.merge = { checked: near.map(other => other.id), into: match?.id ?? null, justification: answer.justification };
+            if (match) {
+              // The earlier story is kept; the surviving story is re-evaluated by the next pass (it grew).
+              const [keep, drop] = match.first_seen_at <= story.first_seen_at ? [match.id, storyId] : [storyId, match.id];
+              mergeStories(db, keep, drop, now());
+              db.prepare("UPDATE watch_candidate SET status = 'merged', stage = 'done', related_story_id = ?, reason = ?, updated_at = ? WHERE story_id = ? AND owner = ?")
+                .run(keep, `Même événement qu’une autre actualité, fusionnées : ${answer.justification}`, now(), drop, agent.owner);
+              stepOutcome({ state: "refused", reason: drop === storyId ? "Même événement qu’une actualité antérieure : fusionnée avec elle." : "Même événement qu’une actualité plus récente : absorbée, réévaluation à suivre.", result: { near: near.length, merged: true, absorbed: drop !== storyId } });
+              if (drop === storyId) return { status: "done", result: { outcome: "merged", into: keep } };
+              store.update(agentId, storyId, { stage: "merge", data: stages });
+              return { status: "done", result: { outcome: "merged", absorbed: drop } };
+            }
+          } else {
+            stages.merge = { checked: [], into: null, justification: null };
+            stepLog("Aucune actualité proche : vérification par le modèle non nécessaire.");
           }
-        } else stages.merge = { checked: [], into: null, justification: null };
-        save("novelty");
+          save("novelty");
+          return null;
+        }, { dependsOn: ["evidence"] });
+        if (merged) return merged;
       }
 
       // 3. Novelty against the agent's real publications and its recent accepted candidates.
-      if (!stages.novelty) {
-        await publications.ensureIndexed();
-        const storyTokens = new Set(tokens(items.map(item => `${item.title} ${item.summary}`).join(" ")));
-        const overlap = (text: string) => {
-          const other = new Set(tokens(text));
-          let shared = 0;
-          for (const token of other) if (storyTokens.has(token)) shared++;
-          return shared / Math.max(1, Math.min(storyTokens.size, other.size));
-        };
-        const references = [
-          ...publications.agentPublications(agentId).filter(p => !p.test && now() - p.publishedAt.getTime() < 30 * DAY)
-            .map(p => ({ kind: "publication" as const, id: p.id, text: `(publiée le ${p.publishedAt.toISOString().slice(0, 10)}) ${p.excerpt}` })),
-          ...db.prepare<[string, string, number], { story_id: string; data: string; updated_at: number }>("SELECT story_id, data, updated_at FROM watch_candidate WHERE agent_id = ? AND story_id != ? AND status = 'accepted' AND updated_at >= ?").all(agentId, storyId, now() - 7 * DAY)
-            .map(c => { const d = JSON.parse(c.data) as StageData; return { kind: "story" as const, id: c.story_id, text: `(candidat retenu) ${d.title ?? ""} — ${(d.novelty?.newFacts ?? []).join(" ; ")}` }; }),
-        ].map(reference => ({ ...reference, score: overlap(reference.text) })).filter(reference => reference.score >= 0.15).sort((a, b) => b.score - a.score).slice(0, 5);
-        if (!references.length) {
-          stages.novelty = { kind: "new", related: null, score: 1, newFacts: [], justification: "Aucune publication ni candidat antérieur proche.", relatedPublicationId: null, relatedStoryId: null };
-        } else {
-          const labelled = references.map((reference, i) => ({ ...reference, label: `${reference.kind === "publication" ? "P" : "C"}${i + 1}` }));
-          const answer = await ask("novelty", `Nouvelle actualité :\n${render(screening)}\n\nPublications et candidats antérieurs du ΞAgent :\n${labelled.map(reference => `[${reference.label}] ${clip(reference.text, 600)}`).join("\n")}\n\n"duplicate" : aucune information nouvelle, même reformulée. "development" : suite d’un sujet déjà traité, avec au moins un fait nouveau (liste-les). "new" : sujet non traité.\nFormat : {"kind": "new" | "development" | "duplicate", "related": "P1" | "C2" | null, "score": nouveauté de 0 à 1, "newFacts": ["…"], "justification": "…"}`, noveltySchema);
-          const related = labelled.find(reference => reference.label === answer.related);
-          // A duplicate or a development must name what it repeats or continues.
-          stages.novelty = !related && answer.kind !== "new"
-            ? { ...answer, kind: "new", score: Math.max(answer.score, 0.5), justification: `${answer.justification} (référence absente : traitée comme nouvelle)`, relatedPublicationId: null, relatedStoryId: null }
-            : { ...answer, relatedPublicationId: related?.kind === "publication" ? related.id : null, relatedStoryId: related?.kind === "story" ? related.id : null };
-        }
-        save("extraction", { novelty: stages.novelty.score, novelty_kind: stages.novelty.kind, related_publication_id: stages.novelty.relatedPublicationId, related_story_id: stages.novelty.relatedStoryId });
-      }
-      const novelty = stages.novelty;
+      const novelty = await step("novelty", "Analyse de nouveauté", async () => {
+        let compared: number | null = null;
+        if (!stages.novelty) {
+          await publications.ensureIndexed();
+          const storyTokens = new Set(tokens(items.map(item => `${item.title} ${item.summary}`).join(" ")));
+          const overlap = (text: string) => {
+            const other = new Set(tokens(text));
+            let shared = 0;
+            for (const token of other) if (storyTokens.has(token)) shared++;
+            return shared / Math.max(1, Math.min(storyTokens.size, other.size));
+          };
+          const references = [
+            ...publications.agentPublications(agentId).filter(p => !p.test && now() - p.publishedAt.getTime() < 30 * DAY)
+              .map(p => ({ kind: "publication" as const, id: p.id, text: `(publiée le ${p.publishedAt.toISOString().slice(0, 10)}) ${p.excerpt}` })),
+            ...db.prepare<[string, string, number], { story_id: string; data: string; updated_at: number }>("SELECT story_id, data, updated_at FROM watch_candidate WHERE agent_id = ? AND story_id != ? AND status = 'accepted' AND updated_at >= ?").all(agentId, storyId, now() - 7 * DAY)
+              .map(c => { const d = JSON.parse(c.data) as StageData; return { kind: "story" as const, id: c.story_id, text: `(candidat retenu) ${d.title ?? ""} — ${(d.novelty?.newFacts ?? []).join(" ; ")}` }; }),
+          ].map(reference => ({ ...reference, score: overlap(reference.text) })).filter(reference => reference.score >= 0.15).sort((a, b) => b.score - a.score).slice(0, 5);
+          compared = references.length;
+          if (!references.length) {
+            stages.novelty = { kind: "new", related: null, score: 1, newFacts: [], justification: "Aucune publication ni candidat antérieur proche.", relatedPublicationId: null, relatedStoryId: null };
+            stepLog("Aucune publication ni candidat antérieur proche : sujet nouveau sans appel au modèle.");
+          } else {
+            const labelled = references.map((reference, i) => ({ ...reference, label: `${reference.kind === "publication" ? "P" : "C"}${i + 1}` }));
+            const answer = await ask("novelty", `Nouvelle actualité :\n${render(screening)}\n\nPublications et candidats antérieurs du ΞAgent :\n${labelled.map(reference => `[${reference.label}] ${clip(reference.text, 600)}`).join("\n")}\n\n"duplicate" : aucune information nouvelle, même reformulée. "development" : suite d’un sujet déjà traité, avec au moins un fait nouveau (liste-les). "new" : sujet non traité.\nFormat : {"kind": "new" | "development" | "duplicate", "related": "P1" | "C2" | null, "score": nouveauté de 0 à 1, "newFacts": ["…"], "justification": "…"}`, noveltySchema);
+            const related = labelled.find(reference => reference.label === answer.related);
+            // A duplicate or a development must name what it repeats or continues.
+            stages.novelty = !related && answer.kind !== "new"
+              ? { ...answer, kind: "new", score: Math.max(answer.score, 0.5), justification: `${answer.justification} (référence absente : traitée comme nouvelle)`, relatedPublicationId: null, relatedStoryId: null }
+              : { ...answer, relatedPublicationId: related?.kind === "publication" ? related.id : null, relatedStoryId: related?.kind === "story" ? related.id : null };
+          }
+          save("extraction", { novelty: stages.novelty.score, novelty_kind: stages.novelty.kind, related_publication_id: stages.novelty.relatedPublicationId, related_story_id: stages.novelty.relatedStoryId });
+        } else stepOutcome({ state: "skipped", reason: "Résultat de nouveauté réutilisé (reprise)." });
+        const value = stages.novelty;
+        stepOutcome({ result: { references: compared, kind: value.kind, score: value.score, related: !!(value.relatedPublicationId || value.relatedStoryId) } });
+        if (value.kind === "duplicate") stepOutcome({ state: "refused", reason: "Déjà traité : aucune information nouvelle par rapport aux publications ou candidats antérieurs du ΞAgent." });
+        return value;
+      }, { dependsOn: ["evidence"] });
       if (novelty.kind === "duplicate") return finish("rejected", `Déjà traité : ${novelty.justification}`);
 
       // 4. Claims extracted by the model, checked against the sources by code, with the trust of the retained topic.
-      const evidence = evidenceFor(relevance.topicId);
-      stages.sources = describeSources(evidence);
-      if (!evidence.length) return finish("held", "Aucune source utilisable pour le topic retenu : toutes y sont refusées.");
-      const usableEvidence = evidence.filter(source => usableText(source.title, source.text).usable);
-      if (!usableEvidence.length) return finish("held", "Aucun contenu exploitable dans les sources approuvées du topic retenu.");
-      // Older candidates have no `extractedFrom`: their extraction was asked on the articles last shown.
-      const basis = stages.extractedFrom ?? previousSources;
-      if (stages.extraction && basis?.join(" ") !== usableEvidence.map(source => source.itemId).join(" ")) {
-        delete stages.extraction; delete stages.contradictions; delete stages.verification; delete stages.importance;
-      } else if (stages.extraction) stages.extractedFrom ??= usableEvidence.map(source => source.itemId);
-      if (!stages.extraction) {
-        stages.extraction = await ask("extraction", `Sources (chaque texte est identifié par [In]) :\n${render(usableEvidence)}\n\nExtrais au plus 12 affirmations atomiques (une information chacune), sans rien ajouter aux textes, uniquement depuis les lignes « Texte ». Le titre, l’auteur, la signature, les crédits photo, les dates de publication et autres métadonnées ne sont jamais des affirmations.\n- "kind" : "fact" (fait rapporté), "attributed" (déclaration d’une personne ou d’une institution), "hypothesis" (prévision, conditionnel, hypothèse), "interpretation" (analyse, opinion, jugement).\n- "attribution" : qui parle ou agit, pour une déclaration ou pour un acte d’une institution ; sinon null.\n- Texte d’une « publication officielle de l’institution » : ce qu’elle annonce ou fait elle-même est "attributed", avec pour "attribution" le nom de cette institution (ex. : "NASA") ; une déclaration d’une autre personne citée dans ce texte reste attribuée à cette personne.\n- "evidence" : [{"item": "In", "quote": "citation copiée mot pour mot du texte In"}].\nContradictions (indices à partir de 0) : signale seulement deux affirmations factuelles qui ne peuvent pas être vraies en même temps (ex. : « 20 % de grévistes » et « 60 % de grévistes » pour le même décompte). Ne sont PAS des contradictions : deux affirmations qui disent la même chose (redondance), une reformulation, des aspects différents compatibles, une affirmation non étayée ou une absence de preuve. Pour chaque paire : "positions" = ce que chaque affirmation dit du point en litige, "explanation" = pourquoi elles s’excluent, puis "relation" : "incompatible" (contradiction réelle), "compatible", "redundant", "rephrasing" ou "unsupported". Sans contradiction réelle : "contradictions": [].\nÉvalue l’impact réel (conséquences, personnes concernées, portée institutionnelle), pas la couverture médiatique.\nFormat : {"claims": [{"text": "…", "kind": "fact", "attribution": null, "evidence": [{"item": "I1", "quote": "…"}]}], "contradictions": [{"claims": [0, 2], "positions": ["…", "…"], "explanation": "…", "relation": "incompatible"}], "impact": {"score": 0.5, "reasons": ["…"]}}`, extractionSchema);
-        stages.extractedFrom = usableEvidence.map(source => source.itemId);
-        save("verification");
-      }
-      const { claims, contradictions } = verifyClaims(stages.extraction, usableEvidence);
-      stages.contradictions = contradictions;
-      stages.verification = verificationOutcome(claims);
-      db.transaction(() => {
-        db.prepare("DELETE FROM watch_claim WHERE agent_id = ? AND story_id = ?").run(agentId, storyId);
-        const insert = db.prepare("INSERT INTO watch_claim VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-        claims.forEach((claim, i) => insert.run(randomUUID(), agentId, storyId, i, claim.text, claim.kind, claim.attribution, claim.status, claim.reason, JSON.stringify({ quotes: claim.evidence, rejectedQuotes: claim.rejectedQuotes }), claim.independent));
-      })();
-      if (stages.verification.level === "unsupported") return finish("rejected", stages.verification.reason);
-      if (stages.verification.level !== "verified") return finish("held", stages.verification.reason);
+      let usableEvidence!: EvidenceSource[];
+      const unusable = await step("topic-evidence", "Sources du topic retenu", (): HandlerResult | null => {
+        const evidence = evidenceFor(relevance.topicId);
+        stages.sources = describeSources(evidence);
+        usableEvidence = evidence.filter(source => usableText(source.title, source.text).usable);
+        stepOutcome({ result: { sources: evidence.length, usable: usableEvidence.length } });
+        if (!evidence.length) {
+          stepOutcome({ state: "refused", reason: "Aucune source utilisable pour le topic retenu : toutes y sont refusées." });
+          return finish("held", "Aucune source utilisable pour le topic retenu : toutes y sont refusées.");
+        }
+        if (!usableEvidence.length) {
+          stepOutcome({ state: "refused", reason: "Aucun contenu exploitable dans les sources approuvées du topic retenu." });
+          return finish("held", "Aucun contenu exploitable dans les sources approuvées du topic retenu.");
+        }
+        // Older candidates have no `extractedFrom`: their extraction was asked on the articles last shown.
+        const basis = stages.extractedFrom ?? previousSources;
+        if (stages.extraction && basis?.join(" ") !== usableEvidence.map(source => source.itemId).join(" ")) {
+          delete stages.extraction; delete stages.contradictions; delete stages.verification; delete stages.importance;
+          stepLog("Sources différentes de l’extraction précédente : extraction à refaire.");
+          stepOutcome({ result: { sources: evidence.length, usable: usableEvidence.length, extractionReset: true } });
+        } else if (stages.extraction) stages.extractedFrom ??= usableEvidence.map(source => source.itemId);
+        return null;
+      }, { dependsOn: ["evidence", "relevance"] });
+      if (unusable) return unusable;
+      const extraction = await step("extraction", "Extraction des affirmations", async () => {
+        if (!stages.extraction) {
+          stages.extraction = await ask("extraction", `Sources (chaque texte est identifié par [In]) :\n${render(usableEvidence)}\n\nExtrais au plus 12 affirmations atomiques (une information chacune), sans rien ajouter aux textes, uniquement depuis les lignes « Texte ». Le titre, l’auteur, la signature, les crédits photo, les dates de publication et autres métadonnées ne sont jamais des affirmations.\n- "kind" : "fact" (fait rapporté), "attributed" (déclaration d’une personne ou d’une institution), "hypothesis" (prévision, conditionnel, hypothèse), "interpretation" (analyse, opinion, jugement).\n- "attribution" : qui parle ou agit, pour une déclaration ou pour un acte d’une institution ; sinon null.\n- Texte d’une « publication officielle de l’institution » : ce qu’elle annonce ou fait elle-même est "attributed", avec pour "attribution" le nom de cette institution (ex. : "NASA") ; une déclaration d’une autre personne citée dans ce texte reste attribuée à cette personne.\n- "evidence" : [{"item": "In", "quote": "citation copiée mot pour mot du texte In"}].\nContradictions (indices à partir de 0) : signale seulement deux affirmations factuelles qui ne peuvent pas être vraies en même temps (ex. : « 20 % de grévistes » et « 60 % de grévistes » pour le même décompte). Ne sont PAS des contradictions : deux affirmations qui disent la même chose (redondance), une reformulation, des aspects différents compatibles, une affirmation non étayée ou une absence de preuve. Pour chaque paire : "positions" = ce que chaque affirmation dit du point en litige, "explanation" = pourquoi elles s’excluent, puis "relation" : "incompatible" (contradiction réelle), "compatible", "redundant", "rephrasing" ou "unsupported". Sans contradiction réelle : "contradictions": [].\nÉvalue l’impact réel (conséquences, personnes concernées, portée institutionnelle), pas la couverture médiatique.\nFormat : {"claims": [{"text": "…", "kind": "fact", "attribution": null, "evidence": [{"item": "I1", "quote": "…"}]}], "contradictions": [{"claims": [0, 2], "positions": ["…", "…"], "explanation": "…", "relation": "incompatible"}], "impact": {"score": 0.5, "reasons": ["…"]}}`, extractionSchema);
+          stages.extractedFrom = usableEvidence.map(source => source.itemId);
+          save("verification");
+        } else stepOutcome({ state: "skipped", reason: "Extraction réutilisée (reprise) : mêmes sources." });
+        const value = stages.extraction;
+        stepOutcome({ result: { claims: value.claims.length, contradictions: value.contradictions.length, impact: value.impact.score } });
+        return value;
+      }, { dependsOn: ["topic-evidence"] });
+      let claims!: VerifiedClaim[];
+      const verified = await step("verification", "Vérification des affirmations", (): HandlerResult | null => {
+        const checked = verifyClaims(extraction, usableEvidence);
+        claims = checked.claims;
+        stages.contradictions = checked.contradictions;
+        stages.verification = verificationOutcome(claims);
+        db.transaction(() => {
+          db.prepare("DELETE FROM watch_claim WHERE agent_id = ? AND story_id = ?").run(agentId, storyId);
+          const insert = db.prepare("INSERT INTO watch_claim VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+          claims.forEach((claim, i) => insert.run(randomUUID(), agentId, storyId, i, claim.text, claim.kind, claim.attribution, claim.status, claim.reason, JSON.stringify({ quotes: claim.evidence, rejectedQuotes: claim.rejectedQuotes }), claim.independent));
+        })();
+        stepOutcome({ result: { ...countByStatus(claims), claims: claims.length, contradictionsKept: checked.contradictions.filter(entry => entry.kept).length, level: stages.verification.level } });
+        // These reasons are fixed templates (verificationOutcome), never model text.
+        if (stages.verification.level === "unsupported") { stepOutcome({ state: "refused", reason: stages.verification.reason }); return finish("rejected", stages.verification.reason); }
+        if (stages.verification.level !== "verified") { stepOutcome({ state: "refused", reason: stages.verification.reason }); return finish("held", stages.verification.reason); }
+        return null;
+      }, { dependsOn: ["extraction", "topic-evidence"] });
+      if (verified) return verified;
 
       // 5. Importance and lane, within the agent's thresholds and real ceilings.
-      stages.importance = scoreImportance({ impact: stages.extraction.impact.score, relevance: relevance.score, novelty: novelty.score, noveltyKind: novelty.kind === "development" ? "development" : "new", claims });
-      const publishedAt = publications.agentPublications(agentId).filter(p => !p.test).map(p => p.publishedAt);
-      const lane = chooseLane({ score: stages.importance.score, independent: stages.importance.independent, primary: stages.importance.primary, policy: agent.watch.policy, publishedAt, now: new Date(now()) });
+      const lane = await step("importance", "Importance et voie de publication", () => {
+        stages.importance = scoreImportance({ impact: extraction.impact.score, relevance: relevance.score, novelty: novelty.score, noveltyKind: novelty.kind === "development" ? "development" : "new", claims });
+        const publishedAt = publications.agentPublications(agentId).filter(p => !p.test).map(p => p.publishedAt);
+        const chosen = chooseLane({ score: stages.importance.score, independent: stages.importance.independent, primary: stages.importance.primary, policy: agent.watch.policy, publishedAt, now: new Date(now()) });
+        stepOutcome({ result: { score: stages.importance.score, lane: chosen.lane, independent: stages.importance.independent, primary: stages.importance.primary } });
+        return chosen;
+      }, { dependsOn: ["extraction", "relevance", "novelty", "verification"] });
 
       // 6. One story, one agent of the owner: the most relevant one keeps it.
-      const rivals = db.prepare<[string, string, string], { agent_id: string; relevance: number; created_at: number }>("SELECT agent_id, relevance, created_at FROM watch_candidate WHERE owner = ? AND story_id = ? AND agent_id != ? AND status IN ('accepted', 'held')").all(agent.owner, storyId, agentId);
-      const handle = (id: string) => `@${agents.find(item => item.id === id)?.handle ?? "ΞAgent"}`;
-      const stronger = rivals.find(rival => rival.relevance > relevance.score || (rival.relevance === relevance.score && rival.created_at <= row.created_at));
-      if (stronger) return finish("rejected", `Déjà attribuée à ${handle(stronger.agent_id)} (pertinence supérieure ou égale).`, { importance: stages.importance.score });
-      for (const rival of rivals) {
-        db.prepare("UPDATE watch_candidate SET status = 'rejected', lane = NULL, reason = ?, updated_at = ? WHERE agent_id = ? AND story_id = ?").run(`Réattribuée à ${handle(agentId)} (pertinence supérieure).`, now(), rival.agent_id, storyId);
-      }
-      return finish("accepted", `${stages.verification.reason} ${lane.reason}`, { importance: stages.importance.score, lane: lane.lane });
+      const importance = stages.importance!;
+      return await step("rivals", "Attribution entre ΞAgents", () => {
+        const rivals = db.prepare<[string, string, string], { agent_id: string; relevance: number; created_at: number }>("SELECT agent_id, relevance, created_at FROM watch_candidate WHERE owner = ? AND story_id = ? AND agent_id != ? AND status IN ('accepted', 'held')").all(agent.owner, storyId, agentId);
+        const handle = (id: string) => `@${agents.find(item => item.id === id)?.handle ?? "ΞAgent"}`;
+        const stronger = rivals.find(rival => rival.relevance > relevance.score || (rival.relevance === relevance.score && rival.created_at <= current.created_at));
+        if (stronger) {
+          stepOutcome({ state: "refused", reason: "Déjà attribuée à un autre ΞAgent du propriétaire (pertinence supérieure ou égale).", result: { rivals: rivals.length } });
+          return finish("rejected", `Déjà attribuée à ${handle(stronger.agent_id)} (pertinence supérieure ou égale).`, { importance: importance.score });
+        }
+        for (const rival of rivals) {
+          db.prepare("UPDATE watch_candidate SET status = 'rejected', lane = NULL, reason = ?, updated_at = ? WHERE agent_id = ? AND story_id = ?").run(`Réattribuée à ${handle(agentId)} (pertinence supérieure).`, now(), rival.agent_id, storyId);
+        }
+        stepOutcome({ result: { rivals: rivals.length, reassigned: rivals.length, lane: lane.lane } });
+        return finish("accepted", `${stages.verification!.reason} ${lane.reason}`, { importance: importance.score, lane: lane.lane });
+      }, { dependsOn: ["relevance", "importance"] });
     } catch (error) {
       if (error instanceof InferenceUnavailableError || error instanceof InferenceConfigError) {
         store.update(agentId, storyId, { reason: `En attente de l’inférence locale : ${error.message}`, data: stages });

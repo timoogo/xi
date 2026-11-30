@@ -8,6 +8,7 @@ import { createJobQueue, type Job, type JobQueue } from "../jobs";
 import { FetchError, type PoliteFetch } from "../net";
 import { canonicalUrl } from "../stories";
 import type { SourceStore } from "../sources";
+import { step as track, stepOutcome } from "../steps";
 import { usableText } from "../usable";
 import { identify, planChain, privateUrl, targetFor } from "./identifiers";
 import { enrichmentProviders } from "./providers";
@@ -120,12 +121,23 @@ export function enrichItemHandler({ db, fetch, now = Date.now, contact = process
     migrateEnrichment(db);
     const payload = job.payload as { target?: Target; providers?: ProviderId[] };
     const target = payload.target;
-    if (!target || !["url", "doi", "pmid", "pmcid"].includes(target.kind) || typeof target.key !== "string" || !Array.isArray(payload.providers)) return { status: "done", result: { outcome: "invalid-payload" } };
-    const providers = payload.providers.filter((id): id is ProviderId => (PROVIDERS as readonly string[]).includes(id));
-    if (!providers.length || target.kind === "url" && privateUrl(target.url ?? "")) return { status: "done", result: { outcome: "ineligible" } };
+    const checked = await track("payload", "Validation de la tâche", () => {
+      if (!target || !["url", "doi", "pmid", "pmcid"].includes(target.kind) || typeof target.key !== "string" || !Array.isArray(payload.providers)) {
+        stepOutcome({ state: "warning", reason: "Données de la tâche invalides : enrichissement non traité.", result: { outcome: "invalid-payload" } });
+        return { outcome: "invalid-payload" as const };
+      }
+      const providers = payload.providers.filter((id): id is ProviderId => (PROVIDERS as readonly string[]).includes(id));
+      if (!providers.length || target.kind === "url" && privateUrl(target.url ?? "")) {
+        stepOutcome({ state: "refused", reason: "Cible non éligible (aucun fournisseur actif ou adresse privée).", result: { outcome: "ineligible", providers: providers.length } });
+        return { outcome: "ineligible" as const };
+      }
+      stepOutcome({ result: { kind: target.kind, providers: providers.length } });
+      return { target, providers };
+    });
+    if ("outcome" in checked) return { status: "done", result: { outcome: checked.outcome } };
+    const { providers } = checked;
+    const valid = checked.target;
     const started = now();
-    const sourceTarget = target.kind === "url" ? { ...target, key: canonicalUrl(target.url ?? "").key } : target;
-    const chain = chainFrom({ ...target, key: sourceTarget.key }, providers);
     const outcomes: { provider: ProviderId; record: EnrichmentRecord }[] = [];
     const steps: { target: Target; provider: ProviderId }[] = [];
     const addSteps = (targets: Target[]) => {
@@ -136,57 +148,95 @@ export function enrichItemHandler({ db, fetch, now = Date.now, contact = process
         for (const provider of selected) if (!steps.some(existing => existing.provider === provider && existing.target.kind === step.kind && existing.target.key === step.key)) steps.push({ target: step, provider });
       }
     };
-    addSteps(chain);
+    const { sourceTarget, chain } = await track("chain", "Chaîne de fournisseurs", () => {
+      const sourceTarget = valid.kind === "url" ? { ...valid, key: canonicalUrl(valid.url ?? "").key } : valid;
+      const chain = chainFrom({ ...valid, key: sourceTarget.key }, providers);
+      addSteps(chain);
+      stepOutcome({ result: { providers: steps.length, targets: chain.length } });
+      return { sourceTarget, chain };
+    }, { dependsOn: ["payload"] });
     let discovered: { kind: "doi" | "pmid" | "pmcid"; key: string }[] = [];
+    const tried: string[] = [];
     for (let index = 0; index < steps.length; index++) {
       const { target: step, provider: providerId } = steps[index];
-      const cached = enrichmentRecord(db, step, providerId, now());
-      if (cached && ["done", "empty", "ineligible"].includes(cached.status) && (cached.status !== "ineligible" || now() - cached.lastUsedAt < (cached.reason === "robots" ? 7 * DAY : 30 * DAY))) {
-        outcomes.push({ provider: providerId, record: cached });
-        const storyItem = db.prepare<[Target["kind"], string], { title: string }>("SELECT i.title FROM watch_item_enrichment l JOIN watch_item i ON i.id=l.item_id WHERE l.target_kind=? AND l.target_key=? LIMIT 1").get(step.kind, step.key);
-        if (storyItem && hasUsableAbstract(cached.fields, storyItem.title)) break;
-        continue;
-      }
-      if (cached?.status === "failed" && cached.nextAttemptAt !== null && cached.nextAttemptAt > now()) return waitResult(cached.nextAttemptAt, "Nouvel essai d’enrichissement différé.");
-      const provider = enrichmentProviders[providerId];
-      if (!provider.accepts(step)) continue;
-      try {
-        const outcome = await provider.enrich(step, { fetch, contact, now });
-        const attempts = (cached?.attempts ?? 0) + 1;
-        const record = saveOutcome(db, step, providerId, provider.version, outcome, attempts, now());
-        outcomes.push({ provider: providerId, record });
-        if (outcome.status === "done" && outcome.discovered) discovered = [...discovered, ...outcome.discovered];
-        const storyItem = db.prepare<[Target["kind"], string], { title: string }>("SELECT i.title FROM watch_item_enrichment l JOIN watch_item i ON i.id=l.item_id WHERE l.target_kind=? AND l.target_key=? LIMIT 1").get(step.kind, step.key);
-        if (outcome.status === "done" && storyItem && hasUsableAbstract(outcome.fields, storyItem.title)) break;
-      } catch (error) {
-        if (error instanceof FetchError && error.code === "throttled") return waitResult(error.retryAt ?? now() + 60_000, "Fournisseur à ménager : enrichissement différé.");
-        if (error instanceof FetchError && error.code === "robots") {
-          saveEnrichmentRecord(db, { target: step, provider: providerId, version: provider.version, status: "ineligible", reason: "robots", fields: [], sourceUrl: null, retrievedAt: null, attempts: (cached?.attempts ?? 0) + 1, nextAttemptAt: null }, now());
-          continue;
+      const key = `provider-${providerId}-${index + 1}`;
+      tried.push(key);
+      // The provider's attempt: "break" (enough material), "continue" (next provider) or the job's wait.
+      const control = await track(key, `Fournisseur ${providerId}`, async (): Promise<"break" | "continue" | ReturnType<typeof waitResult>> => {
+        const cached = enrichmentRecord(db, step, providerId, now());
+        if (cached && ["done", "empty", "ineligible"].includes(cached.status) && (cached.status !== "ineligible" || now() - cached.lastUsedAt < (cached.reason === "robots" ? 7 * DAY : 30 * DAY))) {
+          outcomes.push({ provider: providerId, record: cached });
+          const storyItem = db.prepare<[Target["kind"], string], { title: string }>("SELECT i.title FROM watch_item_enrichment l JOIN watch_item i ON i.id=l.item_id WHERE l.target_kind=? AND l.target_key=? LIMIT 1").get(step.kind, step.key);
+          const sufficient = !!storyItem && hasUsableAbstract(cached.fields, storyItem.title);
+          stepOutcome({ result: { cached: true, status: cached.status, fields: cached.fields.length, sufficient } });
+          return sufficient ? "break" : "continue";
         }
-        const attempts = (cached?.attempts ?? 0) + 1;
-        const delay = attempts === 1 ? 60 * 60_000 : attempts === 2 ? 6 * 60 * 60_000 : 24 * 60 * 60_000;
-        saveEnrichmentRecord(db, { target: step, provider: providerId, version: provider.version, status: "failed", reason: error instanceof FetchError ? error.code : "network", fields: [], sourceUrl: null, retrievedAt: null, attempts, nextAttemptAt: attempts < MAX_ATTEMPTS ? now() + delay : null }, now());
-        if (attempts < MAX_ATTEMPTS) return waitResult(now() + delay, "Nouvel essai d’enrichissement différé.");
-      }
-      if (step.kind === "url" && discovered.length) {
-        const items = db.prepare<[string], { item_id: string }>("SELECT item_id FROM watch_item_enrichment WHERE target_kind='url' AND target_key=?").all(step.key);
-        for (const item of items) for (const found of discovered) linkItem(db, item.item_id, { kind: found.kind, key: found.key, url: step.url }, "discovered", now());
-        const follow = chainFrom({ kind: "url", key: step.key, url: step.url }, providers, discovered);
-        for (const target of follow) if (!chain.some(item => item.kind === target.kind && item.key === target.key)) chain.push(target);
-        addSteps(follow);
-      }
+        if (cached?.status === "failed" && cached.nextAttemptAt !== null && cached.nextAttemptAt > now()) {
+          stepOutcome({ state: "waiting", reason: "Nouvel essai différé après un échec récent de ce fournisseur.", result: { cached: true, status: "failed", attempts: cached.attempts } });
+          return waitResult(cached.nextAttemptAt, "Nouvel essai d’enrichissement différé.");
+        }
+        const provider = enrichmentProviders[providerId];
+        if (!provider.accepts(step)) {
+          stepOutcome({ state: "refused", reason: "Fournisseur non applicable à cette cible.", result: { accepted: false } });
+          return "continue";
+        }
+        try {
+          const outcome = await provider.enrich(step, { fetch, contact, now });
+          const attempts = (cached?.attempts ?? 0) + 1;
+          const record = saveOutcome(db, step, providerId, provider.version, outcome, attempts, now());
+          outcomes.push({ provider: providerId, record });
+          if (outcome.status === "done" && outcome.discovered) discovered = [...discovered, ...outcome.discovered];
+          const storyItem = db.prepare<[Target["kind"], string], { title: string }>("SELECT i.title FROM watch_item_enrichment l JOIN watch_item i ON i.id=l.item_id WHERE l.target_kind=? AND l.target_key=? LIMIT 1").get(step.kind, step.key);
+          const sufficient = outcome.status === "done" && !!storyItem && hasUsableAbstract(outcome.fields, storyItem.title);
+          stepOutcome({
+            state: outcome.status === "ineligible" ? "refused" : undefined, reason: outcome.status === "ineligible" ? "Cible non éligible pour ce fournisseur." : undefined,
+            result: { cached: false, status: outcome.status, fields: outcome.status === "done" ? outcome.fields.length : 0, discovered: outcome.status === "done" ? outcome.discovered?.length ?? 0 : 0, sufficient },
+          });
+          if (sufficient) return "break";
+        } catch (error) {
+          if (error instanceof FetchError && error.code === "throttled") {
+            stepOutcome({ state: "waiting", reason: "Fournisseur à ménager : enrichissement différé.", result: { code: error.code } });
+            return waitResult(error.retryAt ?? now() + 60_000, "Fournisseur à ménager : enrichissement différé.");
+          }
+          if (error instanceof FetchError && error.code === "robots") {
+            saveEnrichmentRecord(db, { target: step, provider: providerId, version: provider.version, status: "ineligible", reason: "robots", fields: [], sourceUrl: null, retrievedAt: null, attempts: (cached?.attempts ?? 0) + 1, nextAttemptAt: null }, now());
+            stepOutcome({ state: "refused", reason: "Accès refusé par le fichier robots.txt : fournisseur ignoré.", result: { code: error.code } });
+            return "continue";
+          }
+          const attempts = (cached?.attempts ?? 0) + 1;
+          const delay = attempts === 1 ? 60 * 60_000 : attempts === 2 ? 6 * 60 * 60_000 : 24 * 60 * 60_000;
+          const code = error instanceof FetchError ? error.code : "network";
+          saveEnrichmentRecord(db, { target: step, provider: providerId, version: provider.version, status: "failed", reason: code, fields: [], sourceUrl: null, retrievedAt: null, attempts, nextAttemptAt: attempts < MAX_ATTEMPTS ? now() + delay : null }, now());
+          stepOutcome({ state: "warning", reason: `Fournisseur en échec (${code})${attempts < MAX_ATTEMPTS ? " : nouvel essai différé" : " : abandonné après plusieurs essais"}.`, result: { code, attempts, retry: attempts < MAX_ATTEMPTS } });
+          if (attempts < MAX_ATTEMPTS) return waitResult(now() + delay, "Nouvel essai d’enrichissement différé.");
+        }
+        if (step.kind === "url" && discovered.length) {
+          const items = db.prepare<[string], { item_id: string }>("SELECT item_id FROM watch_item_enrichment WHERE target_kind='url' AND target_key=?").all(step.key);
+          for (const item of items) for (const found of discovered) linkItem(db, item.item_id, { kind: found.kind, key: found.key, url: step.url }, "discovered", now());
+          const follow = chainFrom({ kind: "url", key: step.key, url: step.url }, providers, discovered);
+          for (const target of follow) if (!chain.some(item => item.kind === target.kind && item.key === target.key)) chain.push(target);
+          addSteps(follow);
+        }
+        return "continue";
+      }, { dependsOn: ["chain"] });
+      if (control === "break") break;
+      if (control !== "continue") return control;
     }
     const completed = outcomes.some(({ record }) => record.status !== "failed");
     const result = { outcome: completed ? "complete" : "empty", providers: outcomes.map(item => item.provider), durationMs: now() - started };
     const targets = [sourceTarget, ...chain].filter((item, index, all) => all.findIndex(other => other.kind === item.kind && other.key === item.key) === index);
-    db.transaction(() => {
-      for (const linkedTarget of targets) {
-        const records = outcomes.filter(({ record }) => record.target.kind === linkedTarget.kind && record.target.key === linkedTarget.key);
-        if (!records.length) continue;
-        wakeEvaluations(db, queue, linkedTarget, now());
-      }
-    }).immediate();
+    await track("wake", "Réveil des évaluations", () => {
+      let woken = 0;
+      db.transaction(() => {
+        for (const linkedTarget of targets) {
+          const records = outcomes.filter(({ record }) => record.target.kind === linkedTarget.kind && record.target.key === linkedTarget.key);
+          if (!records.length) continue;
+          wakeEvaluations(db, queue, linkedTarget, now());
+          woken++;
+        }
+      }).immediate();
+      stepOutcome({ result: { targets: woken, outcome: result.outcome } });
+    }, { dependsOn: tried.length ? tried : ["chain"] });
     return { status: "done", result };
   };
 }

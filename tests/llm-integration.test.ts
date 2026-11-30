@@ -15,7 +15,7 @@ import { openVault } from "../src/lib/publications/vault";
 import { createTopicStore } from "../src/lib/topics/store";
 import { draftHandler, draftId } from "../src/lib/watch/drafting";
 import { evaluateHandler, migrateWatchCandidates } from "../src/lib/watch/evaluate";
-import { createJobQueue, type Job } from "../src/lib/watch/jobs";
+import { createJobQueue, migrateWatchJobs, type Job } from "../src/lib/watch/jobs";
 import { agentLLMSettings, bindSafely } from "../src/lib/watch/llm-binding";
 import { createSourceStore } from "../src/lib/watch/sources";
 import { recordEntries } from "../src/lib/watch/stories";
@@ -70,11 +70,14 @@ async function world(t: test.TestContext) {
     return ready.accountId;
   };
   migrateWatchCandidates(db);
+  // Handlers receive jobs claimed from the queue: its table exists in the app before any evaluation.
+  migrateWatchJobs(db);
   const clock = Date.parse("2026-01-15T12:00:00Z");
   const items = [
-    { publisher: "Le Quotidien", title: "Le Parlement adopte la réforme des retraites", summary: "Le Parlement a définitivement adopté jeudi la réforme des retraites." },
-    { publisher: "Le Journal", title: "Réforme des retraites : vote définitif", summary: "Les parlementaires ont voté jeudi la réforme des retraites." },
+    { publisher: "Le Quotidien", title: "Le Parlement adopte la réforme des retraites", summary: "Le Parlement a définitivement adopté jeudi la réforme des retraites. Le texte relève progressivement l'âge légal de départ, modifie le calcul des pensions et prévoit des mesures pour les carrières longues ainsi que pour les métiers pénibles." },
+    { publisher: "Le Journal", title: "Réforme des retraites : vote définitif", summary: "Les parlementaires ont voté jeudi la réforme des retraites. Après plusieurs semaines de débats, la majorité a validé le relèvement de l'âge de départ et la révision du calcul des pensions, malgré l'opposition des syndicats." },
   ];
+  // Feed summaries pass the content gate (usable.ts): evaluation never sends unusable text to a model.
   // Approved catalogue sources: evaluation only uses articles of the owner's catalogue (trust.ts).
   const feeds = await Promise.all(items.map(async (item, i) => {
     const { source } = await sources.propose("alice", { url: `https://${i}.example/rss`, kind: "feed", site: null, publisher: item.publisher, topicIds: [topicId], reliability: { level: "inconnue", reasons: [], estimated: true } }, "alice");

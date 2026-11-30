@@ -1,3 +1,4 @@
+import { observeBinding } from "../watch/events";
 import type Database from "better-sqlite3";
 import { z } from "zod";
 import type { AccountStore } from "../accounts/store";
@@ -100,7 +101,7 @@ export function systemTaskHandler({ store, llm, services, now = Date.now }: { st
       // drainJobs records attempt `${job.id}:${job.attempts}` when it keeps a history; otherwise nothing is written.
       // Logging never fails the task (no history table in a bare test database, for instance).
       const log = (level: RunLog["level"], message: string) => { try { logRun(services.db, `${job.id}:${job.attempts}`, { at: now(), level, message }); } catch { /* diagnostic only */ } };
-      return { status: "done", result: await task.run({ owner: payload.owner, agent, input: task.input.parse(payload.input), llm: options => llm(payload.owner, options), now, services, jobId: job.id, log }) };
+      return { status: "done", result: await task.run({ owner: payload.owner, agent, input: task.input.parse(payload.input), llm: options => observeBinding(llm(payload.owner, options)), now, services, jobId: job.id, log }) };
     } catch (error) {
       if (!(error instanceof InferenceUnavailableError)) throw error;
       const waited = Math.max(0, now() - job.createdAt);

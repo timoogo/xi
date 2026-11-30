@@ -12,10 +12,10 @@ type Option = { value: string; label: string };
 
 function FilterSelect({ label, value, options, onChange }: { label: string; value: string | undefined; options: Option[]; onChange: (value: string | undefined) => void }) {
   const items = [{ value: ALL, label: "Tous" }, ...options];
-  return <div className="grid gap-1">
+  return <div className="grid min-w-0 gap-1">
     <span className="text-xs font-medium text-muted-foreground">{label}</span>
     <Select items={items} value={value ?? ALL} onValueChange={next => onChange(!next || next === ALL ? undefined : String(next))}>
-      <SelectTrigger size="sm" aria-label={label} className="min-w-40"><SelectValue /></SelectTrigger>
+      <SelectTrigger size="sm" aria-label={label} className="w-full min-w-0"><SelectValue /></SelectTrigger>
       <SelectContent>{items.map(item => <SelectItem key={item.value} value={item.value}>{item.label}</SelectItem>)}</SelectContent>
     </Select>
   </div>;
@@ -31,7 +31,7 @@ export function SupervisionFilters({ view, params, agents, topics, period }: {
   const router = useRouter();
   const go = (changes: SupervisionParams) => router.push(supervisionHref(params, changes));
   const states = view === "queue" ? QUEUE_STATES.map(value => ({ value, label: QUEUE_STATE_LABELS[value] })) : view === "activity" ? ACTIVITY_STATES.map(value => ({ value, label: ACTIVITY_STATE_LABELS[value] })) : view === "tasks" ? TASK_STATES.map(value => ({ value, label: TASK_STATE_LABELS[value] })) : null;
-  return <form role="search" aria-label="Filtres de supervision" className="flex flex-wrap items-end gap-3" onSubmit={event => {
+  return <form role="search" aria-label="Filtres de supervision" className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] items-end gap-3" onSubmit={event => {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
     go({ from: String(data.get("from") ?? "") || undefined, to: String(data.get("to") ?? "") || undefined });

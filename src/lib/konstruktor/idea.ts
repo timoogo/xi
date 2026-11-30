@@ -9,7 +9,8 @@ import { tagSchema, TopicError, type Topic } from "../topics/types";
 import { askJson, InferenceConfigError, InferenceOutputError, InferenceUnavailableError, type Inference } from "../watch/inference";
 import { describeLLM } from "../watch/llm-binding";
 import { draftIssues, newDraft, type AgentDraft, type TopicPick } from "../xiagents/draft";
-import { STEP_DONE, STEP_STARTED, stepMessage, type IdeaStepKey } from "./idea-steps";
+import { step as recordStep, stepLog, stepOutcome, type StepOutcome } from "../watch/steps";
+import { IDEA_STEPS, STEP_DONE, STEP_STARTED, stepMessage, type IdeaStepKey } from "./idea-steps";
 
 /**
  * « Créer à partir d'une idée » : the owner's free intention, decomposed by the local model into
@@ -414,26 +415,31 @@ export const planIdea: SystemTask<z.infer<typeof ideaInput>> = {
   input: ideaInput,
   async run({ owner, input, llm, services, log, now }) {
     const step = (key: IdeaStepKey, edge: typeof STEP_STARTED | typeof STEP_DONE) => log("info", stepMessage(key, edge));
-    step("intent", STEP_STARTED);
-    const binding = llm({ minTimeoutMs: IDEA_MIN_TIMEOUT_MS });
-    if (!binding.ok) throw new InferenceConfigError(binding.message);
-    const model = describeLLM(binding.resolved);
-    const { shared, personal } = await services.topics.visible(owner);
-    // The owner's own ΞAgents only (the list also holds other owners' public ones, which still count for the hierarchy).
-    const accounts = await services.accounts.list(owner);
-    const tree = hierarchy(accounts);
-    const perimeters = new Map((await services.accounts.watchAgents()).map(agent => [agent.id, agent.profile?.perimeter ?? ""]));
-    const agents: IdeaAgent[] = accounts.filter(account => account.owner === owner).map(account => ({
-      id: account.id, handle: account.handle, name: account.name, topicIds: account.editorial ? [account.editorial.primaryTopicId, ...account.editorial.secondaryTopicIds] : [],
-      mission: [account.description, ...(perimeters.get(account.id) ?? "").split("\n").filter(line => !/^\s*Exclut\b/i.test(line))].join("\n").trim(),
-      parentId: tree.get(account.id)?.parentId ?? null, depth: tree.get(account.id)?.depth ?? 0,
-    }));
-    const context = { catalog: [...personal, ...shared], agents };
-    const taken = agents.map(agent => agent.name);
-    log("info", `Intention de ${input.text.length} caractères ; ${context.catalog.length} topics et ${agents.length} ΞAgents existants à comparer après génération.`);
-    step("intent", STEP_DONE);
+    // Each logged stage (idea-steps.ts, kept for the idea page) is also a recorded step with the same key and label.
+    const stage = <T>(key: Exclude<IdeaStepKey, "preview">, work: () => Promise<T>, options: { dependsOn?: readonly string[]; outcome?: (value: Awaited<T>) => StepOutcome | null | undefined } = {}) =>
+      recordStep(key, IDEA_STEPS.find(item => item.key === key)!.label, work, options);
+    const { binding, model, context, agents, taken } = await stage("intent", async () => {
+      step("intent", STEP_STARTED);
+      const binding = llm({ minTimeoutMs: IDEA_MIN_TIMEOUT_MS });
+      if (!binding.ok) throw new InferenceConfigError(binding.message);
+      const model = describeLLM(binding.resolved);
+      const { shared, personal } = await services.topics.visible(owner);
+      // The owner's own ΞAgents only (the list also holds other owners' public ones, which still count for the hierarchy).
+      const accounts = await services.accounts.list(owner);
+      const tree = hierarchy(accounts);
+      const perimeters = new Map((await services.accounts.watchAgents()).map(agent => [agent.id, agent.profile?.perimeter ?? ""]));
+      const agents: IdeaAgent[] = accounts.filter(account => account.owner === owner).map(account => ({
+        id: account.id, handle: account.handle, name: account.name, topicIds: account.editorial ? [account.editorial.primaryTopicId, ...account.editorial.secondaryTopicIds] : [],
+        mission: [account.description, ...(perimeters.get(account.id) ?? "").split("\n").filter(line => !/^\s*Exclut\b/i.test(line))].join("\n").trim(),
+        parentId: tree.get(account.id)?.parentId ?? null, depth: tree.get(account.id)?.depth ?? 0,
+      }));
+      const context = { catalog: [...personal, ...shared], agents };
+      const taken = agents.map(agent => agent.name);
+      log("info", `Intention de ${input.text.length} caractères ; ${context.catalog.length} topics et ${agents.length} ΞAgents existants à comparer après génération.`);
+      step("intent", STEP_DONE);
+      return { binding, model, context, agents, taken };
+    }, { outcome: value => ({ result: { characters: input.text.length, topics: value.context.catalog.length, agents: value.agents.length } }) });
 
-    step("generate", STEP_STARTED);
     let calls = 0;
     const inference: Inference = {
       async complete(request) {
@@ -446,52 +452,70 @@ export const planIdea: SystemTask<z.infer<typeof ideaInput>> = {
     };
     const timedOut = (error: unknown) => error instanceof InferenceUnavailableError && error.code === "timeout"
       ? new TopicError(`Le modèle local (${model}) n’a pas répondu dans le délai de ${Math.round(binding.resolved.options.timeoutMs / 60_000)} min. Rien n’a été créé. Relancez la génération, raccourcissez l’idée ou choisissez un modèle plus rapide.`, 408) : error;
-    const ask = async (problems: string[], attempts: number) => {
-      try {
-        return await askJson(inference, { model: binding.resolved.model, system: SYSTEM, prompt: buildIdeaPrompt(input.text, problems, taken), stage: "idea" }, ideaAnswerSchema, attempts);
-      } catch (error) {
-        if (error instanceof InferenceOutputError) throw new TopicError(`${error.message} Reformulez votre idée ou relancez la génération. Rien n’a été créé.`, 422);
-        throw timedOut(error);
+    const answer = await stage("generate", async () => {
+      step("generate", STEP_STARTED);
+      const ask = async (problems: string[], attempts: number) => {
+        try {
+          return await askJson(inference, { model: binding.resolved.model, system: SYSTEM, prompt: buildIdeaPrompt(input.text, problems, taken), stage: "idea" }, ideaAnswerSchema, attempts);
+        } catch (error) {
+          if (error instanceof InferenceOutputError) throw new TopicError(`${error.message} Reformulez votre idée ou relancez la génération. Rien n’a été créé.`, 422);
+          throw timedOut(error);
+        }
+      };
+      let answer = await ask([], 2);
+      let problems = answerProblems(answer, taken);
+      if (problems.length) {
+        log("warn", `Proposition à corriger : ${problems.join(" ")}`);
+        stepLog(`Proposition à corriger (${problems.length} problème(s)) : nouvel appel au modèle.`, "warn");
+        answer = await ask(problems, 1);
+        problems = answerProblems(answer, taken);
+        if (problems.length) throw new TopicError(`Proposition du modèle inutilisable : ${problems.join(" ")} Reformulez votre idée ou relancez la génération. Rien n’a été créé.`, 422);
       }
-    };
-    let answer = await ask([], 2);
-    let problems = answerProblems(answer, taken);
-    if (problems.length) {
-      log("warn", `Proposition à corriger : ${problems.join(" ")}`);
-      answer = await ask(problems, 1);
-      problems = answerProblems(answer, taken);
-      if (problems.length) throw new TopicError(`Proposition du modèle inutilisable : ${problems.join(" ")} Reformulez votre idée ou relancez la génération. Rien n’a été créé.`, 422);
-    }
-    step("generate", STEP_DONE);
+      step("generate", STEP_DONE);
+      return answer;
+    }, { dependsOn: ["intent"], outcome: answer => ({ result: { domains: answer.domains.length, topics: answer.topics.length, calls } }) });
 
-    step("match", STEP_STARTED);
-    const groups: MatchGroup[] = answer.domains.map(domain => {
-      const topics = answer.topics.filter(topic => nameKey(topic.domain) === nameKey(domain.name)).map(topic => topic.name);
-      return { name: domain.name, description: domain.description, topics, candidates: candidates({ name: domain.name, description: domain.description, topics }, agents, context.catalog) };
-    }).filter(group => group.candidates.length);
-    let placed: ReturnType<typeof checkPlacements> = { placements: new Map(), notes: [] };
-    if (!groups.length) log("info", agents.length ? "Aucun ΞAgent existant n’a de mission proche des domaines proposés : pas d’appel au modèle, de nouveaux ΞAgents sont proposés." : "Aucun ΞAgent existant : de nouveaux ΞAgents sont proposés.");
-    else {
-      log("info", groups.map(group => `« ${group.name} » : candidats ${group.candidates.map(item => `@${item.agent.handle} (${item.shared.join(", ")})`).join(", ")}.`).join(" "));
-      try {
-        const decisions = await askJson(inference, { model: binding.resolved.model, system: MATCH_SYSTEM, prompt: buildMatchPrompt(groups, context.catalog, input.text), stage: "idea" }, matchAnswerSchema, 2);
-        placed = checkPlacements(decisions, groups, agents);
-        for (const [key, placement] of placed.placements) log("info", `« ${groups.find(group => nameKey(group.name) === key)!.name} » : ${placement.type === "attach" ? `rattachement à @${placement.agent.handle}` : `sous-agent de @${placement.parent.handle} (${placement.specialty})`}.`);
-        for (const note of placed.notes) log("warn", note);
-      } catch (error) {
-        if (!(error instanceof InferenceOutputError)) throw timedOut(error);
-        log("warn", "Réponse du modèle inexploitable pour l’organisation : rien n’est rattaché, de nouveaux ΞAgents sont proposés.");
-        placed.notes = ["Organisation parmi vos ΞAgents indisponible (réponse du modèle inexploitable) : de nouveaux ΞAgents sont proposés."];
+    const placed = await stage("match", async () => {
+      step("match", STEP_STARTED);
+      const groups: MatchGroup[] = answer.domains.map(domain => {
+        const topics = answer.topics.filter(topic => nameKey(topic.domain) === nameKey(domain.name)).map(topic => topic.name);
+        return { name: domain.name, description: domain.description, topics, candidates: candidates({ name: domain.name, description: domain.description, topics }, agents, context.catalog) };
+      }).filter(group => group.candidates.length);
+      let placed: ReturnType<typeof checkPlacements> = { placements: new Map(), notes: [] };
+      if (!groups.length) log("info", agents.length ? "Aucun ΞAgent existant n’a de mission proche des domaines proposés : pas d’appel au modèle, de nouveaux ΞAgents sont proposés." : "Aucun ΞAgent existant : de nouveaux ΞAgents sont proposés.");
+      else {
+        log("info", groups.map(group => `« ${group.name} » : candidats ${group.candidates.map(item => `@${item.agent.handle} (${item.shared.join(", ")})`).join(", ")}.`).join(" "));
+        try {
+          const decisions = await askJson(inference, { model: binding.resolved.model, system: MATCH_SYSTEM, prompt: buildMatchPrompt(groups, context.catalog, input.text), stage: "idea" }, matchAnswerSchema, 2);
+          placed = checkPlacements(decisions, groups, agents);
+          for (const [key, placement] of placed.placements) log("info", `« ${groups.find(group => nameKey(group.name) === key)!.name} » : ${placement.type === "attach" ? `rattachement à @${placement.agent.handle}` : `sous-agent de @${placement.parent.handle} (${placement.specialty})`}.`);
+          for (const note of placed.notes) log("warn", note);
+        } catch (error) {
+          if (!(error instanceof InferenceOutputError)) throw timedOut(error);
+          log("warn", "Réponse du modèle inexploitable pour l’organisation : rien n’est rattaché, de nouveaux ΞAgents sont proposés.");
+          placed.notes = ["Organisation parmi vos ΞAgents indisponible (réponse du modèle inexploitable) : de nouveaux ΞAgents sont proposés."];
+          stepOutcome({ state: "warning", reason: "Réponse du modèle inexploitable pour l’organisation : de nouveaux ΞAgents sont proposés." });
+        }
       }
-    }
-    step("match", STEP_DONE);
+      step("match", STEP_DONE);
+      stepOutcome({ result: { groups: groups.length, placed: placed.placements.size, modelCalled: groups.length > 0 } });
+      return placed;
+    }, { dependsOn: ["intent", "generate"] });
 
-    step("check", STEP_STARTED);
-    const presets = await services.accounts.listPresets(owner);
-    const plan = await planFromAnswer(answer, input.text, input.timeZone, model, context, handle => services.accounts.handleAvailable(handle), presets, placed.placements, placed.notes);
-    const reusedTopics = plan.groups.flatMap(group => group.topics).filter(topic => topic.existing).length;
-    log("info", `${plan.groups.length} ΞAgent(s) : ${plan.groups.filter(group => group.agent.type === "existing").length} existant(s) réutilisé(s), ${plan.groups.filter(group => group.agent.type === "new" && group.agent.parent).length} sous-agent(s), ${plan.groups.filter(group => group.agent.type === "new" && !group.agent.parent).length} nouveau(x) ; ${reusedTopics} topic(s) existant(s) réutilisé(s).`);
-    step("check", STEP_DONE);
+    const plan = await stage("check", async () => {
+      step("check", STEP_STARTED);
+      const presets = await services.accounts.listPresets(owner);
+      const plan = await planFromAnswer(answer, input.text, input.timeZone, model, context, handle => services.accounts.handleAvailable(handle), presets, placed.placements, placed.notes);
+      const reusedTopics = plan.groups.flatMap(group => group.topics).filter(topic => topic.existing).length;
+      log("info", `${plan.groups.length} ΞAgent(s) : ${plan.groups.filter(group => group.agent.type === "existing").length} existant(s) réutilisé(s), ${plan.groups.filter(group => group.agent.type === "new" && group.agent.parent).length} sous-agent(s), ${plan.groups.filter(group => group.agent.type === "new" && !group.agent.parent).length} nouveau(x) ; ${reusedTopics} topic(s) existant(s) réutilisé(s).`);
+      step("check", STEP_DONE);
+      stepOutcome({ result: {
+        groups: plan.groups.length, existingAgents: plan.groups.filter(group => group.agent.type === "existing").length,
+        subAgents: plan.groups.filter(group => group.agent.type === "new" && group.agent.parent).length, newAgents: plan.groups.filter(group => group.agent.type === "new" && !group.agent.parent).length,
+        reusedTopics, issues: plan.groups.reduce((sum, group) => sum + group.issues.length, 0),
+      } });
+      return plan;
+    }, { dependsOn: ["intent", "generate", "match"] });
     return plan;
   },
 };

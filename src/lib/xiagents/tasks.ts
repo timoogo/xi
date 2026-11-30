@@ -21,6 +21,7 @@ type JobRow = { id: string; key: string; kind: string; payload: string; state: s
 function payloadOf(row: JobRow): Record<string, unknown> { try { const data: unknown = JSON.parse(row.payload); return data && typeof data === "object" && !Array.isArray(data) ? data as Record<string, unknown> : {}; } catch { return {}; } }
 function ownJob(row: JobRow, owner: string, agents: readonly WatchAgent[]) {
   if (row.owner === owner) return true;
+  if (row.owner !== null) return false;
   const agentId = payloadOf(row).agentId;
   return typeof agentId === "string" && agents.some(agent => agent.id === agentId && agent.owner === owner);
 }

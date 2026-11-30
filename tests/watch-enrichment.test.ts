@@ -6,7 +6,7 @@ import { identify, planChain, privateUrl } from "../src/lib/watch/enrichment/ide
 import { crossrefProvider } from "../src/lib/watch/enrichment/providers/crossref";
 import { europePmcProvider } from "../src/lib/watch/enrichment/providers/europepmc";
 import { pageProvider } from "../src/lib/watch/enrichment/providers/page";
-import { enrichmentRecord, linkItem, migrateEnrichment, purgeEnrichment, saveEnrichmentRecord } from "../src/lib/watch/enrichment/store";
+import { enrichmentRecord, linkItem, migrateEnrichment, purgeEnrichment, saveEnrichmentRecord, targetPending } from "../src/lib/watch/enrichment/store";
 import { createPoliteFetch, createSafeFetch, type PoliteFetch } from "../src/lib/watch/net";
 import { usableText } from "../src/lib/watch/usable";
 import { verifyClaims, type EvidenceSource } from "../src/lib/watch/evaluate";
@@ -104,5 +104,13 @@ test("enrichment cache persists provenance data and purges only after retention"
 test("enrichment purge also works before the watch item schema is installed", () => {
   const db = new Database(":memory:");
   assert.equal(purgeEnrichment(db, 1_800_000_000_000), 0);
+  db.close();
+});
+
+test("an evaluation can ask for pending enrichment on a database where enrichment never ran", () => {
+  const db = new Database(":memory:");
+  db.exec("CREATE TABLE watch_job (kind TEXT, state TEXT, payload TEXT)");
+  assert.equal(targetPending(db, ["item-1"]), false);
+  assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_item_enrichment'").get());
   db.close();
 });

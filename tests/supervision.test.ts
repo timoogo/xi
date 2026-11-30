@@ -117,7 +117,13 @@ test("forecast versus execution; nothing relevant is not an error; executions fo
   const states = Object.fromEntries(day.activity.filter(item => item.type === "run").map(item => [`${item.agentId}:${item.kind}`, item.state]));
   assert.deepEqual(states, { "a:collect-source": "empty", "a:evaluate-story": "empty", "a:draft-candidate": "done", "b:collect-source": "error", "b:evaluate-story": "retrying", "b:publish-alert": "waiting" });
   assert.equal(day.activity.find(item => item.state === "error")!.reason, "Error: source injoignable");
-  assert.equal(activityState("interrupted", null), "error");
+  // Same reading as the "Tâches" view: an interrupted attempt resumes, a lost lease is taken over elsewhere.
+  assert.equal(activityState("interrupted", null), "waiting");
+  assert.equal(activityState("lost", null), "retrying");
+  assert.equal(activityState("failed", null), "error");
+  assert.equal(activityState("done", { outcome: "error", new: 0 }), "warning");
+  assert.equal(activityState("done", { outcome: "held", reason: "threads-disabled" }), "warning");
+  assert.equal(activityState("done", { outcome: "held", reason: "model-declined" }), "empty");
   assert.equal(activityState("done", { outcome: "no-candidates" }), "empty");
   // Everything about one news: its runs, its publication decision and @arbitre's decision.
   const story = supervision(w.db, "alice", [a, b], { view: "activity", story: "s1", from: "2026-01-01", to: "2026-01-31" }, JAN(15));

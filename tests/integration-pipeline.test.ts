@@ -87,9 +87,10 @@ test("integration: Konstruktor → validation → deployment → collection → 
   const local = model(answer);
   const inference = { complete: async (request: ChatRequest) => { local.requests.push(request); return answer(request); } };
   let app: App = await setup(t, local.binding);
+  app.clock.at = clock.now;
   const root = app.root;
   /** A process restart: every store and connection reopened on the same SQLite file and vault. */
-  const restart = async () => { await app.close(); app = await setup(t, local.binding, { root }); };
+  const restart = async () => { await app.close(); app = await setup(t, local.binding, { root }); app.clock.at = clock.now; };
 
   // 1. Konstruktor: a conversation proposes, nothing is written before the owner's validation.
   await app.store.list();
@@ -139,7 +140,7 @@ test("integration: Konstruktor → validation → deployment → collection → 
   /** Passes every 5 minutes until `until` holds; `between` runs after each pass (a restart, a check). */
   async function passes(until: () => boolean, max: number, between?: (i: number) => Promise<void>) {
     for (let i = 0; i < max && !until(); i++) {
-      await engine().pass();
+      app.clock.at = clock.now; await engine().pass();
       if (between) await between(i);
       clock.now += 5 * MIN;
     }

@@ -8,6 +8,7 @@ import { FeedError } from "./feeds";
 import { InferenceConfigError, InferenceUnavailableError } from "./inference";
 import type { Job } from "./jobs";
 import { FetchError } from "./net";
+import { closeOpenSteps, migrateRunSteps, purgeOrphanSteps, resetSteps } from "./steps";
 
 /**
  * Orchestration of the ΞAgents on top of the durable queue (jobs.ts):
@@ -86,6 +87,7 @@ export function migrateOrchestrator(db: Database.Database) {
     );
     CREATE INDEX IF NOT EXISTS xiagent_grant_agent ON xiagent_grant (agent_id, until_at);
   `);
+  migrateRunSteps(db);
 }
 
 // ---------------------------------------------------------------- errors
@@ -204,6 +206,7 @@ export function startRun(db: Database.Database, input: { id: string; jobId?: str
     .run(now, JSON.stringify({ at: now, level: "warn", message: "Tentative interrompue (redémarrage ou bail expiré) : reprise par une nouvelle tentative." }), input.jobId, input.id);
   db.prepare("INSERT OR REPLACE INTO xiagent_run (id, job_id, agent_id, owner, kind, trigger, status, attempt, max_attempts, started_at, logs) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)")
     .run(input.id, input.jobId ?? null, input.agentId, input.owner, input.kind, input.trigger, input.attempt ?? 1, input.maxAttempts ?? 1, now, JSON.stringify(logs));
+  resetSteps(db, input.id);
   return input.id;
 }
 export function logRun(db: Database.Database, id: string, entry: RunLog) {
@@ -213,6 +216,7 @@ export function finishRun(db: Database.Database, id: string, status: Exclude<Run
   if (extra.log) logRun(db, id, { at: now, level: extra.level ?? (status === "failed" ? "error" : status === "done" ? "info" : "warn"), message: extra.log });
   db.prepare("UPDATE xiagent_run SET status = ?, finished_at = ?, result = coalesce(?, result), error = ? WHERE id = ?")
     .run(status, now, extra.result === undefined ? null : JSON.stringify(extra.result), extra.error?.slice(0, 500) ?? null, id);
+  closeOpenSteps(db, id, status, now);
 }
 
 /** The owner's runs, optionally of one agent (owner-level collection runs included). Owner-scoped: never another user's. */
@@ -249,6 +253,7 @@ export function purgeRuns(db: Database.Database, agents: readonly WatchAgent[], 
   const placeholders = custom.map(() => "?").join(", ");
   purged += db.prepare(`DELETE FROM xiagent_run WHERE status != 'running' AND coalesce(finished_at,started_at) < ? ${custom.length ? `AND (agent_id IS NULL OR agent_id NOT IN (${placeholders}))` : ""}${inactive}`).run(now - maxDays * DAY, ...custom.map(agent => agent.id)).changes;
   purged += db.prepare("DELETE FROM xiagent_grant WHERE until_at < ?").run(now - maxDays * DAY).changes;
+  purgeOrphanSteps(db);
   return purged;
 }
 export const globalRetentionDays = (env: Record<string, string | undefined> = process.env) => {

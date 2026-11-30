@@ -16,7 +16,8 @@ import { agentSchedule, localSunday, nextPublishOpening, publishOpen, publishWin
 import type { SourceStore } from "./sources";
 import { tokens } from "./stories";
 import { establishedUnderTrust, trustResolver } from "./trust";
-import type { Handler } from "./worker";
+import { step, stepOutcome, type StepOutcome } from "./steps";
+import type { Handler, HandlerResult } from "./worker";
 import { closeItem, MAX_AGE, readyItems, syncEditorialQueue, type QueueItem } from "./queue";
 import { DIFFUSION_KIND } from "./orchestrator";
 import { arbitrationId as arbitrationIdOf, type ArbitrationService, type Mention } from "../arbiter/arbitration";
@@ -148,6 +149,28 @@ type CandidateRow = { story_id: string; story_version: number; status: string; l
 type Attempt = { outcome: Outcome; reason: string; retryAt?: number | null };
 /** Every check passed (`prepare`): nothing published, the mention @arbitre would receive. */
 type Prepared = { outcome: "ready"; reason: string; mention: Mention; draftId: string };
+/** The last check an attempt reached (its step's result): `publication`, publishWatchDraft's own outcome. */
+type Probe = { check: string; publication: string | null };
+const ATTEMPT_REASONS: Partial<Record<Outcome | "ready", string>> = {
+  deferred: "Publication reportée par un contrôle (voir le code du contrôle).",
+  abandoned: "Brouillon abandonné par un contrôle (voir le code du contrôle).",
+  skipped: "Aucune publication tentée (voir le code du contrôle).",
+};
+/** Fixed reasons of the early refusals of publication jobs (codes in the steps' result). */
+const ELIGIBILITY_REASONS: Record<string, string> = {
+  "queue-diffusion": "Créneau individuel remplacé par la queue éditoriale.",
+  "agent-blocked": "Publication automatique non permise pour ce ΞAgent (opérateur, état ou mode autonome).",
+  "outside-window": "Hors du calendrier de publication.",
+  "major-events-disabled": "Hors calendrier et exception pour événement majeur désactivée : circuit normal.",
+  queued: "Dans le calendrier de publication : diffusée par la queue éditoriale.",
+  "not-running": "ΞAgent inactif, en pause ou introuvable.",
+  "not-autonomous": "Bilan hebdomadaire réservé à l’autonomie éditoriale.",
+  "weekly-disabled": "Bilan hebdomadaire désactivé pour ce ΞAgent.",
+  "not-weekly-window": "Hors de la fenêtre du dimanche.",
+  "recent-publication": "Publication récente : pas de bilan.",
+};
+/** The step state of an attempt: a refusal is a normal editorial decision. */
+const attemptStep = (value: { outcome: string }): StepOutcome => value.outcome === "published" || value.outcome === "ready" ? {} : { state: "refused", reason: ATTEMPT_REASONS[value.outcome as Outcome] ?? null };
 
 export function createPublisher({ db, accounts, sources, publications, settings, arbitration, now = Date.now }: {
   db: Database.Database; accounts: AccountStore; sources: SourceStore; publications: PublicationStore; settings: PublishSettings;
@@ -208,12 +231,22 @@ export function createPublisher({ db, accounts, sources, publications, settings,
   async function attempt(agentId: string, storyId: string, lane: "night" | "immediate", options?: { queue?: boolean }): Promise<Attempt>;
   async function attempt(agentId: string, storyId: string, lane: "immediate", options: { prepare: true }): Promise<Attempt | Prepared>;
   /** `queue`: chosen by the central diffuser (its window flexibility applies, except to a pending alert: off-hours, alerts need @arbitre). */
-  async function attempt(agentId: string, storyId: string, lane: "night" | "immediate", { prepare = false, queue = false }: { prepare?: boolean; queue?: boolean } = {}): Promise<Attempt | Prepared> {
+  async function attempt(agentId: string, storyId: string, lane: "night" | "immediate", options: { prepare?: boolean; queue?: boolean } = {}): Promise<Attempt | Prepared> {
+    // Inside a step (publication window, alert), the check that ended the attempt: a fixed code, never its reason text.
+    const probe: Probe = { check: "agent", publication: null };
+    const value = await checkAndPublish(agentId, storyId, lane, options, probe);
+    const passed = value.outcome === "published" || value.outcome === "ready";
+    stepOutcome({ result: { outcome: value.outcome, check: passed ? null : probe.check, publication: probe.publication } });
+    return value;
+  }
+
+  async function checkAndPublish(agentId: string, storyId: string, lane: "night" | "immediate", { prepare = false, queue = false }: { prepare?: boolean; queue?: boolean }, probe: Probe): Promise<Attempt | Prepared> {
     const agent = (await accounts.watchAgents()).find(item => item.id === agentId);
     const blocked = agentBlock(agent);
     if (blocked || !agent) return { outcome: "skipped", reason: blocked ?? "ΞAgent introuvable." };
     const policy = agent.watch.policy;
     const row = db.prepare<[string, string], CandidateRow>("SELECT story_id, story_version, status, lane, topic_id, importance, novelty_kind, reason, data FROM watch_candidate WHERE agent_id = ? AND story_id = ?").get(agentId, storyId);
+    probe.check = "draft";
     if (!row || row.status !== "drafted") return { outcome: "skipped", reason: "Aucun brouillon validé pour cette actualité." };
     const data = JSON.parse(row.data) as { draft?: { id: string; revision?: string }; weeklySelected?: boolean; title?: string; importance?: { factors?: { label: string; weight: number; value: number }[] } };
     const draftId = data.draft?.id;
@@ -227,14 +260,17 @@ export function createPublisher({ db, accounts, sources, publications, settings,
     const draft = await publications.get({ id: agent.owner }, draftId).catch(() => null);
     if (!draft) return abandon("Brouillon introuvable.");
     // Interrupted after writing: recorded now, without re-running checks that would see the publication itself.
+    probe.check = "recovered";
     if (draft.status === "published") return recovered(agent, storyId, draftId, lane, draft.visibility);
     // The agent's current limits, on the draft as it is now: never truncated, held for a new drafting.
+    probe.check = "format";
     const limits = agentFormat(db, agent);
     const shape = limits.ok ? checkFormat(draft.messages.map(message => splitSourcesSection(message.body).prose), limits.format) : [`Limites de publication incohérentes : ${limits.problems.join(" ")}`];
     if (shape.length) {
       const reason = `Brouillon hors des limites de publication actuelles : ${shape.slice(0, 2).join(" ")}`;
       return abandon(reason, { status: "held", reason });
     }
+    probe.check = "visibility";
     if (policy.visibility === "public") {
       if (!agent.watch.publicConfirmedAt) return trace("deferred", "Visibilité publique non confirmée.");
       if (!settings.allowPublic) return trace("deferred", "Publication publique non autorisée par l’opérateur (XI_WATCH_AUTOPUBLISH_PUBLIC).");
@@ -242,14 +278,18 @@ export function createPublisher({ db, accounts, sources, publications, settings,
 
     // The news itself: still there, not obsolete, unchanged since the draft.
     const story = db.prepare<[string, string], { item_count: number; first_published_at: string | null; first_seen_at: number }>("SELECT item_count, first_published_at, first_seen_at FROM watch_story WHERE id = ? AND owner = ?").get(storyId, agent.owner);
+    probe.check = "story";
     if (!story) return abandon("Actualité expirée ou fusionnée depuis la rédaction.");
     const origin = story.first_published_at ? Date.parse(story.first_published_at) : story.first_seen_at;
     const maxAge = data.weeklySelected ? MAX_AGE.weekly : MAX_AGE[lane];
+    probe.check = "age";
     if (now() - origin > maxAge) return abandon(`Actualité obsolète (plus de ${Math.round(maxAge / HOUR)} h) : non publiée.`);
+    probe.check = "version";
     if (story.item_count !== row.story_version) return abandon("Nouvelles informations depuis la rédaction : actualité réévaluée.", { status: "accepted", reason: "Réévaluation après de nouvelles informations." });
 
     // The draft's sources under the current trust of the agent and the retained topic: each quote still
     // in its article, each article carried by a source not denied there.
+    probe.check = "sources";
     const trust = await trustResolver(db, sources, agent.owner);
     for (const note of draft.sources) {
       const item = note.url ? db.prepare<[string, string], { id: string; title: string; summary: string }>("SELECT id, title, summary FROM watch_item WHERE owner = ? AND url = ?").get(agent.owner, note.url) : undefined;
@@ -264,11 +304,14 @@ export function createPublisher({ db, accounts, sources, publications, settings,
       if (!healthy) return trace("deferred", `Source indisponible depuis plusieurs collectes : ${note.publisher ?? note.title}.`);
     }
     const claims = db.prepare<[string, string], { status: string; evidence: string }>("SELECT status, evidence FROM watch_claim WHERE agent_id = ? AND story_id = ?").all(agentId, storyId);
+    probe.check = "claims";
     if (!claims.some(claim => claim.status === "corroborated" || claim.status === "primary")) return abandon("Plus aucune affirmation établie.");
     // Trust lowered since the evaluation (approval withdrawn, pending sources only): retried at the next window, never published meanwhile.
+    probe.check = "trust";
     if (!establishedUnderTrust(db, trust, { agentId, topicId: row.topic_id, claims })) return trace("deferred", "Source plus approuvée : aucune affirmation n’est plus établie par une source approuvée dans ce périmètre.");
 
     // No equivalent recent publication; no second alert on one event without a real development.
+    probe.check = "duplicate";
     if (db.prepare("SELECT 1 FROM watch_decision WHERE agent_id = ? AND story_id = ? AND outcome = 'published' AND at > ?").get(agentId, storyId, now() - 7 * DAY)) return abandon("Actualité déjà publiée cette semaine.");
     await publications.ensureIndexed();
     const own = new Set(tokens(`${draft.summary} ${draft.messages.map(message => message.body.split("## Sources")[0]).join(" ")}`));
@@ -279,12 +322,14 @@ export function createPublisher({ db, accounts, sources, publications, settings,
       return theirs.size >= 5 && shared / Math.min(own.size, theirs.size) >= 0.6;
     });
     if (equivalent) return abandon("Publication équivalente récente : non republiée.");
+    probe.check = "immediate-cap";
     if (lane === "immediate") {
       if (policy.maxImmediatePerDay === 0 || immediatesSince(agentId, now() - DAY) >= policy.maxImmediatePerDay) return trace("deferred", "Plafond d’alertes immédiates atteint : fenêtre nocturne.");
     }
     if (prepare) return { outcome: "ready", reason: "Contrôles de publication réussis.", draftId, mention: mention(agent, row, data, story, draft, claims) };
 
     // Under the cross-process lock: configuration and ceilings re-read at the exact moment.
+    probe.check = "publication";
     let retryAt: number | null = null;
     const offHours = lane === "immediate" && !publishOpen(agent, now());
     const result = await publications.publishWatchDraft(agent.owner, agentId, draftId, {
@@ -309,6 +354,7 @@ export function createPublisher({ db, accounts, sources, publications, settings,
         setCandidate(agentId, storyId, { status: "published", reason: "Publiée automatiquement." });
       })(),
     });
+    probe.publication = result.outcome;
     if (result.outcome === "published") return { outcome: "published", reason: "Publiée." };
     if (result.outcome === "already") return recovered(agent, storyId, draftId, lane, result.snapshot.visibility);
     const reason = "reason" in result ? result.reason : "";
@@ -320,21 +366,30 @@ export function createPublisher({ db, accounts, sources, publications, settings,
 
   /** Night window: drafted candidates by importance, as long as ceilings allow; the job waits for the interval inside the window. */
   const night: Handler = async job => {
-    // Replaced by the central diffuser: a window job left from before never publishes beside it.
-    if (settings.diffusion === "queue") return { status: "done", result: { outcome: "skipped", reason: "Créneau individuel remplacé par la queue éditoriale." } };
     const { agentId } = job.payload as { agentId: string };
-    const agent = (await accounts.watchAgents()).find(item => item.id === agentId);
-    const blocked = agentBlock(agent);
-    if (blocked) return { status: "done", result: { outcome: "skipped", reason: blocked } };
-    if (!publishOpen(agent!, now())) return { status: "done", result: { outcome: "skipped", reason: outsideWindow(agent) } };
-    const rows = db.prepare<[string], { story_id: string }>("SELECT story_id FROM watch_candidate WHERE agent_id = ? AND status = 'drafted' AND lane IN ('night', 'immediate') ORDER BY importance DESC, updated_at").all(agentId);
+    const refusal = await step("eligibility", "Conditions de publication", async (): Promise<{ code: string; result: HandlerResult } | { agent: WatchAgent }> => {
+      // Replaced by the central diffuser: a window job left from before never publishes beside it.
+      if (settings.diffusion === "queue") return { code: "queue-diffusion", result: { status: "done", result: { outcome: "skipped", reason: "Créneau individuel remplacé par la queue éditoriale." } } };
+      const agent = (await accounts.watchAgents()).find(item => item.id === agentId);
+      const blocked = agentBlock(agent);
+      if (blocked) return { code: "agent-blocked", result: { status: "done", result: { outcome: "skipped", reason: blocked } } };
+      if (!publishOpen(agent!, now())) return { code: "outside-window", result: { status: "done", result: { outcome: "skipped", reason: outsideWindow(agent) } } };
+      return { agent: agent! };
+    }, { outcome: value => "code" in value ? { state: "refused", reason: ELIGIBILITY_REASONS[value.code] ?? null, result: { code: value.code } } : null });
+    if ("code" in refusal) return refusal.result;
+    const { agent } = refusal;
+    const rows = await step("candidates", "Brouillons à publier", () => db.prepare<[string], { story_id: string }>("SELECT story_id FROM watch_candidate WHERE agent_id = ? AND status = 'drafted' AND lane IN ('night', 'immediate') ORDER BY importance DESC, updated_at").all(agentId),
+      { dependsOn: ["eligibility"], outcome: list => ({ state: list.length ? undefined : "refused", reason: list.length ? undefined : "Aucun brouillon validé à publier.", result: { candidates: list.length } }) });
     if (!rows.length) return { status: "done", result: { outcome: "no-candidates" } };
     let published = 0;
-    for (const row of rows) {
-      const result = await attempt(agentId, row.story_id, "night");
+    for (const [index, row] of rows.entries()) {
+      // Waits inside the window when a check gives a retry time before its end.
+      const waits = (value: Attempt) => value.outcome === "deferred" && !!value.retryAt && value.retryAt < (publishWindow(agent, now())?.end ?? 0);
+      const result = await step(`publish-${index + 1}`, "Contrôles et publication", () => attempt(agentId, row.story_id, "night"),
+        { dependsOn: ["candidates"], outcome: value => waits(value) ? { state: "waiting", reason: "Publication reportée dans la fenêtre : nouvel essai prévu." } : attemptStep(value) });
       if (result.outcome === "published") published++;
       if (result.outcome === "deferred" && result.retryAt) {
-        if (result.retryAt < (publishWindow(agent!, now())?.end ?? 0)) return { status: "wait", until: new Date(result.retryAt), reason: result.reason };
+        if (result.retryAt < (publishWindow(agent, now())?.end ?? 0)) return { status: "wait", until: new Date(result.retryAt), reason: result.reason };
         break;
       }
     }
@@ -355,43 +410,69 @@ export function createPublisher({ db, accounts, sources, publications, settings,
    */
   const alert: Handler = async job => {
     const { agentId, storyId, storyVersion } = job.payload as { agentId: string; storyId: string; storyVersion?: number };
-    const agent = (await accounts.watchAgents()).find(item => item.id === agentId);
-    // Without the major-event exception, an alert only goes out inside the publish calendar.
-    if (agent && !publishOpen(agent, now()) && !agentSchedule(agent).majorEvents.enabled) {
-      return toNormalCircuit(agent, storyId, "Hors du calendrier de publication et exception pour événement majeur désactivée : différée au calendrier.");
-    }
-    // Inside the calendar, the central diffuser publishes it (first among its owner's contents).
-    if (settings.diffusion === "queue" && agent && publishOpen(agent, now())) {
-      // A diffusion waiting for its pace runs now: alerts are not paced (see `diffuse`).
-      db.prepare("UPDATE watch_job SET run_after = ?, updated_at = ? WHERE kind = ? AND state = 'pending' AND run_after > ?").run(now(), now(), DIFFUSION_KIND, now());
-      return { status: "done", result: { outcome: "queued", reason: "Dans le calendrier de publication : diffusée par la queue éditoriale." } };
-    }
-    let arbitrated: string | null = null;
-    if (agent && !publishOpen(agent, now()) && !agentBlock(agent)) {
-      const row = db.prepare<[string, string], { status: string; lane: string | null; story_version: number }>("SELECT status, lane, story_version FROM watch_candidate WHERE agent_id = ? AND story_id = ?").get(agentId, storyId);
-      // This alert's version only (older jobs carry none): a newer version has its own alert and request.
-      const version = storyVersion ?? row?.story_version;
-      if (!row || row.status !== "drafted" || row.lane !== "immediate" || version !== row.story_version) {
-        if (arbitration && version !== undefined) arbitration.close(arbitrationIdOf(agentId, storyId, version), "obsolete", "Candidat modifié, publié ou réévalué depuis la demande.");
-        return { status: "done", result: { outcome: "skipped", reason: "Alerte périmée : le candidat a changé depuis." } };
+    // The circuit of this alert: normal (back to the calendar), queued (central diffuser), arbitration (off-hours) or direct.
+    const route = await step("eligibility", "Calendrier et circuit de l’alerte", async (): Promise<{ code: string; result: HandlerResult } | { agent: WatchAgent | undefined; arbitrate: boolean }> => {
+      const agent = (await accounts.watchAgents()).find(item => item.id === agentId);
+      // Without the major-event exception, an alert only goes out inside the publish calendar.
+      if (agent && !publishOpen(agent, now()) && !agentSchedule(agent).majorEvents.enabled) {
+        return { code: "major-events-disabled", result: toNormalCircuit(agent, storyId, "Hors du calendrier de publication et exception pour événement majeur désactivée : différée au calendrier.") };
       }
-      let request = arbitration?.get(arbitrationIdOf(agentId, storyId, row.story_version)) ?? null;
+      // Inside the calendar, the central diffuser publishes it (first among its owner's contents).
+      if (settings.diffusion === "queue" && agent && publishOpen(agent, now())) {
+        // A diffusion waiting for its pace runs now: alerts are not paced (see `diffuse`).
+        db.prepare("UPDATE watch_job SET run_after = ?, updated_at = ? WHERE kind = ? AND state = 'pending' AND run_after > ?").run(now(), now(), DIFFUSION_KIND, now());
+        return { code: "queued", result: { status: "done", result: { outcome: "queued", reason: "Dans le calendrier de publication : diffusée par la queue éditoriale." } } };
+      }
+      return { agent, arbitrate: !!agent && !publishOpen(agent, now()) && !agentBlock(agent) };
+    }, { outcome: (value): StepOutcome => "code" in value ? { state: "refused", reason: ELIGIBILITY_REASONS[value.code] ?? null, result: { code: value.code } } : { result: { circuit: value.arbitrate ? "arbitration" : "direct" } } });
+    if ("code" in route) return route.result;
+    const { agent } = route;
+    let arbitrated: string | null = null;
+    let publishAfter = "eligibility";
+    if (agent && route.arbitrate) {
+      const candidate = await step("candidate", "Version du candidat", () => {
+        const row = db.prepare<[string, string], { status: string; lane: string | null; story_version: number }>("SELECT status, lane, story_version FROM watch_candidate WHERE agent_id = ? AND story_id = ?").get(agentId, storyId);
+        // This alert's version only (older jobs carry none): a newer version has its own alert and request.
+        const version = storyVersion ?? row?.story_version;
+        if (!row || row.status !== "drafted" || row.lane !== "immediate" || version !== row.story_version) {
+          if (arbitration && version !== undefined) arbitration.close(arbitrationIdOf(agentId, storyId, version), "obsolete", "Candidat modifié, publié ou réévalué depuis la demande.");
+          stepOutcome({ state: "refused", reason: "Alerte périmée : le candidat a changé depuis.", result: { current: false } });
+          return null;
+        }
+        const request = arbitration?.get(arbitrationIdOf(agentId, storyId, row.story_version)) ?? null;
+        stepOutcome({ result: { current: true, version: row.story_version, existingRequest: !!request } });
+        return { row, request };
+      }, { dependsOn: ["eligibility"] });
+      if (!candidate) return { status: "done", result: { outcome: "skipped", reason: "Alerte périmée : le candidat a changé depuis." } };
+      let request = candidate.request;
+      let verdictAfter = "candidate";
       if (!request) {
-        const prepared = await attempt(agentId, storyId, "immediate", { prepare: true });
+        const prepared = await step("checks", "Contrôles avant arbitrage", () => attempt(agentId, storyId, "immediate", { prepare: true }), { dependsOn: ["candidate"], outcome: attemptStep });
         if (prepared.outcome !== "ready") {
           if (prepared.outcome === "deferred") setCandidate(agentId, storyId, { lane: "night", reason: `Alerte différée : ${prepared.reason}` });
           return { status: "done", result: { outcome: prepared.outcome, reason: prepared.reason } };
         }
-        if (!arbitration) return toNormalCircuit(agent, storyId, "@arbitre indisponible dans ce processus : circuit normal.");
-        try {
-          request = await arbitration.solicit({ agent, mention: prepared.mention, draftId: prepared.draftId, follower: job.key });
-        } catch (error) {
-          // A mention @arbitre cannot read (no source note, out of bounds) is never a reason to hold the news.
-          if (!(error instanceof z.ZodError)) throw error;
-          return toNormalCircuit(agent, storyId, "Demande d’arbitrage incomplète (sources ou affirmations manquantes) : circuit normal.");
-        }
+        const solicited = await step("solicit", "Sollicitation de @arbitre", async (): Promise<{ code: string; result: HandlerResult } | { request: NonNullable<typeof request> }> => {
+          if (!arbitration) return { code: "arbiter-unavailable", result: toNormalCircuit(agent, storyId, "@arbitre indisponible dans ce processus : circuit normal.") };
+          try {
+            return { request: await arbitration.solicit({ agent, mention: prepared.mention, draftId: prepared.draftId, follower: job.key }) };
+          } catch (error) {
+            // A mention @arbitre cannot read (no source note, out of bounds) is never a reason to hold the news.
+            if (!(error instanceof z.ZodError)) throw error;
+            return { code: "incomplete-request", result: toNormalCircuit(agent, storyId, "Demande d’arbitrage incomplète (sources ou affirmations manquantes) : circuit normal.") };
+          }
+        }, { dependsOn: ["checks"], outcome: (value): StepOutcome => "code" in value ? { state: "refused", reason: value.code === "arbiter-unavailable" ? "@arbitre indisponible dans ce processus : circuit normal." : "Demande d’arbitrage incomplète : circuit normal.", result: { code: value.code } } : { result: { solicited: true } } });
+        if ("code" in solicited) return solicited.result;
+        request = solicited.request;
+        verdictAfter = "solicit";
       }
-      const verdict = await arbitration!.verdict(request);
+      // The arbiter's justification is model text: only the verdict and the request's status code are recorded.
+      const verdict = await step("verdict", "Décision de @arbitre", () => arbitration!.verdict(request!), {
+        dependsOn: [verdictAfter],
+        outcome: (value): StepOutcome => value.kind === "wait" ? { state: "waiting", reason: "En attente de la décision de @arbitre.", result: { verdict: "wait" } }
+          : value.kind === "normal" ? { state: "refused", reason: "Pas de décision favorable de @arbitre : circuit normal.", result: { verdict: "normal", status: value.request.status } }
+            : { result: { verdict: "favorable" } },
+      });
       if (verdict.kind === "wait") return { status: "wait", until: new Date(verdict.until), reason: verdict.reason, ready: verdict.ready };
       if (verdict.kind === "normal") {
         const reason = `${verdict.reason} Circuit normal.`;
@@ -399,10 +480,14 @@ export function createPublisher({ db, accounts, sources, publications, settings,
         return toNormalCircuit(agent, storyId, reason);
       }
       arbitrated = verdict.request.id;
+      publishAfter = "verdict";
     }
-    const result = await attempt(agentId, storyId, "immediate");
-    if (result.outcome === "deferred") setCandidate(agentId, storyId, { lane: "night", reason: `Alerte différée : ${result.reason}` });
-    if (arbitrated) arbitration!.settle(arbitrated, { result: result.outcome === "published" ? "published" : result.outcome === "deferred" ? "normal" : result.outcome === "abandoned" ? "abandoned" : "skipped", reason: result.reason });
+    const result = await step("publish", "Contrôles et publication", async () => {
+      const result = await attempt(agentId, storyId, "immediate");
+      if (result.outcome === "deferred") setCandidate(agentId, storyId, { lane: "night", reason: `Alerte différée : ${result.reason}` });
+      if (arbitrated) arbitration!.settle(arbitrated, { result: result.outcome === "published" ? "published" : result.outcome === "deferred" ? "normal" : result.outcome === "abandoned" ? "abandoned" : "skipped", reason: result.reason });
+      return result;
+    }, { dependsOn: [publishAfter], outcome: attemptStep });
     return { status: "done", result: { outcome: result.outcome, reason: result.reason } };
   };
 
@@ -482,25 +567,34 @@ export function createPublisher({ db, accounts, sources, publications, settings,
    */
   const weekly: Handler = async job => {
     const { agentId } = job.payload as { agentId: string };
-    const agent = (await accounts.watchAgents()).find(item => item.id === agentId);
-    if (!agent || !runningAgents([agent]).length) return { status: "done", result: { outcome: "skipped", reason: "not-running" } };
-    if ((agent.autonomy && !agent.autonomy.ok) || (agent.autonomy?.values.level ?? "autonomous") !== "autonomous") return { status: "done", result: { outcome: "skipped", reason: "Bilan hebdomadaire réservé à l’autonomie éditoriale." } };
-    if (agent.watch.policy.weeklyReview === false) return { status: "done", result: { outcome: "skipped", reason: "Bilan hebdomadaire désactivé pour ce ΞAgent." } };
-    if (!localSunday(agent, now()) || !publishOpen(agent, now())) return { status: "done", result: { outcome: "skipped", reason: GATE_REASONS["not-weekly-window"] } };
-    await publications.ensureIndexed();
-    if (publications.agentPublications(agentId).some(p => !p.test && now() - p.publishedAt.getTime() < 7 * DAY)) return { status: "done", result: { outcome: "skipped", reason: GATE_REASONS["recent-publication"] } };
-    const rows = db.prepare<[string, number, number, number], { story_id: string; importance: number }>(`SELECT story_id, importance FROM watch_candidate WHERE agent_id = ? AND status = 'accepted' AND lane = 'weekly'
-      AND updated_at >= ? AND importance >= ? ORDER BY importance DESC LIMIT ?`).all(agentId, now() - 7 * DAY, WEEKLY_FLOOR, agent.watch.policy.maxPerDay);
-    if (!rows.length) {
-      decide(agent, { outcome: "skipped", lane: "weekly", reason: "Bilan hebdomadaire non produit : aucune information vérifiée de valeur suffisante." });
-      return { status: "done", result: { outcome: "no-material" } };
-    }
-    for (const row of rows) {
-      db.prepare("UPDATE watch_candidate SET lane = 'night', data = json_set(data, '$.weeklySelected', json('true')), reason = ?, updated_at = ? WHERE agent_id = ? AND story_id = ?")
-        .run("Retenue pour le bilan hebdomadaire (publication distincte, un seul sujet).", now(), agentId, row.story_id);
-      decide(agent, { story: row.story_id, lane: "weekly", outcome: "selected", reason: `Retenue pour le bilan hebdomadaire (importance ${row.importance}).` });
-    }
-    return { status: "done", result: { outcome: "selected", selected: rows.length } };
+    const checked = await step("eligibility", "Conditions du bilan hebdomadaire", async (): Promise<{ code: string; result: HandlerResult } | { agent: WatchAgent }> => {
+      const agent = (await accounts.watchAgents()).find(item => item.id === agentId);
+      if (!agent || !runningAgents([agent]).length) return { code: "not-running", result: { status: "done", result: { outcome: "skipped", reason: "not-running" } } };
+      if ((agent.autonomy && !agent.autonomy.ok) || (agent.autonomy?.values.level ?? "autonomous") !== "autonomous") return { code: "not-autonomous", result: { status: "done", result: { outcome: "skipped", reason: "Bilan hebdomadaire réservé à l’autonomie éditoriale." } } };
+      if (agent.watch.policy.weeklyReview === false) return { code: "weekly-disabled", result: { status: "done", result: { outcome: "skipped", reason: "Bilan hebdomadaire désactivé pour ce ΞAgent." } } };
+      if (!localSunday(agent, now()) || !publishOpen(agent, now())) return { code: "not-weekly-window", result: { status: "done", result: { outcome: "skipped", reason: GATE_REASONS["not-weekly-window"] } } };
+      await publications.ensureIndexed();
+      if (publications.agentPublications(agentId).some(p => !p.test && now() - p.publishedAt.getTime() < 7 * DAY)) return { code: "recent-publication", result: { status: "done", result: { outcome: "skipped", reason: GATE_REASONS["recent-publication"] } } };
+      return { agent };
+    }, { outcome: value => "code" in value ? { state: "refused", reason: ELIGIBILITY_REASONS[value.code] ?? null, result: { code: value.code } } : null });
+    if ("code" in checked) return checked.result;
+    const { agent } = checked;
+    const selected = await step("selection", "Sélection des informations vérifiées", () => {
+      const rows = db.prepare<[string, number, number, number], { story_id: string; importance: number }>(`SELECT story_id, importance FROM watch_candidate WHERE agent_id = ? AND status = 'accepted' AND lane = 'weekly'
+        AND updated_at >= ? AND importance >= ? ORDER BY importance DESC LIMIT ?`).all(agentId, now() - 7 * DAY, WEEKLY_FLOOR, agent.watch.policy.maxPerDay);
+      if (!rows.length) {
+        decide(agent, { outcome: "skipped", lane: "weekly", reason: "Bilan hebdomadaire non produit : aucune information vérifiée de valeur suffisante." });
+        return 0;
+      }
+      for (const row of rows) {
+        db.prepare("UPDATE watch_candidate SET lane = 'night', data = json_set(data, '$.weeklySelected', json('true')), reason = ?, updated_at = ? WHERE agent_id = ? AND story_id = ?")
+          .run("Retenue pour le bilan hebdomadaire (publication distincte, un seul sujet).", now(), agentId, row.story_id);
+        decide(agent, { story: row.story_id, lane: "weekly", outcome: "selected", reason: `Retenue pour le bilan hebdomadaire (importance ${row.importance}).` });
+      }
+      return rows.length;
+    }, { dependsOn: ["eligibility"], outcome: count => ({ state: count ? undefined : "refused", reason: count ? undefined : "Aucune information vérifiée de valeur suffisante : pas de bilan.", result: { selected: count } }) });
+    if (!selected) return { status: "done", result: { outcome: "no-material" } };
+    return { status: "done", result: { outcome: "selected", selected } };
   };
 
   return { attempt, handlers: { "publication-window": night, "publish-alert": alert, "weekly-review": weekly, [DIFFUSION_KIND]: diffuse } };

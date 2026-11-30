@@ -14,6 +14,7 @@ import { addDays, intervals, isValidTimeZone, localDate, zonedInstant, type Inte
 import { agentSchedule } from "./schedule";
 import { ACTIVITY_STATES, QUEUE_STATES, SUPERVISION_VIEWS, type ActivityState } from "./supervision-shared";
 import { parseTaskCursor, taskQueue } from "./tasks-view";
+import { readResult, RUN_STATUS_READING } from "./outcomes";
 export * from "./supervision-shared";
 
 /**
@@ -69,19 +70,15 @@ const HOUR = 3_600_000;
 
 // ---------------------------------------------------------------- executions
 
-const EMPTY_OUTCOMES = new Set(["no-candidates", "no-ready", "nothing-published", "no-material", "skipped", "held", "rejected", "already-evaluated", "already-drafted", "merged", "queued", "deferred", "abandoned"]);
-/** What a recorded run amounted to, from its status and result. */
+/** What a recorded run amounted to, from its status and result: the same reading as the "Tâches" view (outcomes.ts). */
 export function activityState(status: RunStatus, result: unknown): ActivityState {
-  if (status === "failed" || status === "interrupted" || status === "lost") return "error";
-  if (status === "running" || status === "waiting" || status === "retrying") return status;
-  const value = (result ?? {}) as { outcome?: unknown; new?: unknown; proposed?: unknown };
-  if (typeof value.outcome === "string" && EMPTY_OUTCOMES.has(value.outcome)) return "empty";
-  if (value.new === 0 || value.proposed === 0) return "empty";
-  return "done";
+  if (status !== "done") return RUN_STATUS_READING[status]?.activity ?? "error";
+  const { kind } = readResult(result);
+  return kind === "warning" ? "warning" : kind === "refusal" ? "empty" : "done";
 }
 const DECISION_STATE: Record<string, ActivityState> = { published: "done", selected: "done", deferred: "waiting", abandoned: "empty", skipped: "empty" };
 const ARBITRATION_STATE: Record<ArbitrationStatus, ActivityState> = { pending: "waiting", favorable: "done", refused: "done", unavailable: "error", disabled: "empty", expired: "empty", obsolete: "empty" };
-const STATUS_OF: Partial<Record<ActivityState, RunStatus[]>> = { error: ["failed", "interrupted", "lost"], waiting: ["waiting"], retrying: ["retrying"], running: ["running"], done: ["done"], empty: ["done"] };
+const STATUS_OF: Partial<Record<ActivityState, RunStatus[]>> = { error: ["failed"], waiting: ["waiting", "interrupted"], retrying: ["retrying", "lost"], running: ["running"], done: ["done"], empty: ["done"], warning: ["done"] };
 
 export type ActivityItem = {
   type: "run" | "decision" | "arbitration"; id: string; at: number; end: number | null; agentId: string | null; kind: string; state: ActivityState;

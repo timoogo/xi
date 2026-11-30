@@ -1,8 +1,10 @@
 import type Database from "better-sqlite3";
 import type { WatchAgent } from "../accounts/types";
+import { systemAgentDefinition } from "../system-agents/registry";
 import { nextJob, type Candidate, type Reason } from "../watch/scheduling";
 import { migrateWatchJobs } from "../watch/jobs";
 import { activeGrants, admit } from "../watch/orchestrator";
+import { readResult } from "./outcomes";
 
 const DAY = 86_400_000;
 const PAGE = 50;
@@ -20,13 +22,59 @@ const safeJson = (raw: string | null) => { try { return raw ? JSON.parse(raw) as
 
 type TaskRow = { id: string; kind: string; key: string; payload: string; state: string; priority: number; run_after: number; attempts: number; max_attempts: number; last_error: string | null; result: string | null; created_at: number; updated_at: number; fair_key: string | null; owner: string | null; rowid: number; manual_rank: number | null; override_priority: number | null; held_at: number | null; override_at: number | null };
 export type TaskStatus = "running" | "pending" | "scheduled" | "held" | "done" | "failed" | "cancelled";
+/** What the task amounts to for a reader, independent of the queue state used to pilot it. */
+export type TaskResultState = "success" | "warning" | "failed" | "running" | "pending" | "held" | "cancelled";
+export type TaskResult = { state: TaskResultState; reason: string; attention: boolean };
 export type TaskView = {
   id: string; kind: string; title: string; agentId: string | null; status: TaskStatus; trigger: string;
   computed: { priority: number; score: number; band: number };
   override: { rank: number | null; priority: "low" | "normal" | "high" | null; heldAt: number | null; updatedAt: number } | null;
   position: number | null; reasons: { code: Reason; label: string }[]; runAfter: number; createdAt: number; updatedAt: number;
-  attempts: number; maxAttempts: number; lastError: string | null; outcome: string | null; actions: string[];
+  attempts: number; maxAttempts: number; lastError: string | null; result: TaskResult; actions: string[];
 };
+
+// Readings of persisted results are shared with the "Exécutions" view (outcomes.ts).
+// Only fixed sentences leave this module: handler errors and results may hold private text.
+const LEASE_EXPIRED = "Lease expired after the last attempt.";
+type RunFacts = { retried: number; latest: string | null };
+
+const finishedOutcome = (row: TaskRow) => readResult(safeJson(row.result)).kind;
+
+/** Same work on the same subject: a later success makes an earlier error obsolete. */
+function subjectOf(kind: string, payload: Record<string, unknown>) {
+  if (kind === "system-task") return null;
+  const target = payload.target && typeof payload.target === "object" ? payload.target as Record<string, unknown> : {};
+  const parts = [payload.agentId, payload.storyId, payload.sourceId, target.kind, target.key].filter((part): part is string => typeof part === "string");
+  return parts.length ? [kind, ...parts].join("\u0000") : null;
+}
+
+function taskResult(row: TaskRow, status: TaskStatus, runs: RunFacts | undefined, superseded: boolean): TaskResult {
+  const attempt = `tentative ${row.attempts}/${row.max_attempts}`;
+  const later = " Une exécution ultérieure de la même tâche a réussi depuis.";
+  switch (status) {
+    case "running": return { state: "running", reason: `En cours d’exécution (${attempt}).`, attention: false };
+    case "held": return { state: "held", reason: "En pause à votre demande : elle ne démarrera pas avant sa reprise.", attention: false };
+    case "cancelled": return { state: "cancelled", reason: "Annulée avant son démarrage.", attention: false };
+    case "pending": case "scheduled": {
+      if (runs?.latest === "retrying") return { state: "pending", reason: `Nouvel essai prévu après un échec temporaire (${attempt} consommée).`, attention: false };
+      if (runs?.latest === "waiting" || runs?.latest === "interrupted") return { state: "pending", reason: "Reportée sans consommer de tentative : reprise automatique prévue.", attention: false };
+      return { state: "pending", reason: status === "scheduled" ? "Planifiée : elle attend sa date ou sa plage d’exécution." : "En attente de démarrage.", attention: false };
+    }
+    case "failed": {
+      const reason = row.last_error === LEASE_EXPIRED ? "Échec définitif : la dernière tentative n’a pas abouti (bail expiré)."
+        : row.attempts < row.max_attempts ? "Échec définitif : erreur permanente, la tâche n’a pas été réessayée."
+        : `Échec définitif après ${row.attempts}/${row.max_attempts} tentatives.`;
+      return { state: "failed", reason: superseded ? reason + later : reason, attention: !superseded };
+    }
+    case "done": {
+      const reading = readResult(safeJson(row.result), row.kind);
+      const retried = runs?.retried ? ` après ${runs.retried} échec${runs.retried > 1 ? "s" : ""} temporaire${runs.retried > 1 ? "s" : ""} résolu${runs.retried > 1 ? "s" : ""}` : "";
+      if (reading.kind === "warning") return { state: "warning", reason: superseded ? reading.reason + later : reading.reason!, attention: reading.attention && !superseded };
+      if (reading.kind === "refusal") return { state: "success", reason: reading.reason ? `${reading.reason}${retried ? ` (terminée${retried})` : ""}` : `Terminée sans suite${retried} : décision normale du pipeline, aucune intervention nécessaire.`, attention: false };
+      return { state: "success", reason: `Terminée avec succès${retried}.`, attention: false };
+    }
+  }
+}
 
 export type TaskCursor = { at: number; id: string };
 export const cursorOfTask = (task: Pick<TaskView, "updatedAt" | "id">) => `${task.updatedAt}:${encodeURIComponent(task.id)}`;
@@ -46,6 +94,7 @@ function taskStatus(row: TaskRow, now: number): TaskStatus {
 }
 
 function title(db: Database.Database, owner: string, kind: string, payload: Record<string, unknown>) {
+  if (kind === "system-task" && payload.kind === "konstruktor" && payload.task === "plan-idea") return "Préparer un plan à partir d’une idée";
   if (typeof payload.title === "string") return payload.title.slice(0, 160);
   if (typeof payload.storyId === "string") return db.prepare<[string, string], { title: string }>("SELECT title FROM watch_story WHERE id=? AND owner=?").get(payload.storyId, owner)?.title ?? labels[kind] ?? kind;
   return labels[kind] ?? kind;
@@ -59,6 +108,7 @@ function ownerJobs(db: Database.Database, owner: string, agents: readonly WatchA
     FROM watch_job j LEFT JOIN watch_job_override o ON o.job_id=j.id AND o.owner=? WHERE j.owner=? OR j.owner IS NULL OR j.fair_key LIKE 'agent:%'`).all(owner, owner);
   return all.filter(row => {
     if (row.owner === owner) return true;
+    if (row.owner !== null) return false;
     const payload = safeJson(row.payload);
     return typeof payload.agentId === "string" && ids.has(payload.agentId);
   });
@@ -67,7 +117,8 @@ function ownerJobs(db: Database.Database, owner: string, agents: readonly WatchA
 export function taskQueue(db: Database.Database, owner: string, agents: readonly WatchAgent[], options: { agent?: string; kind?: string; state?: string; before?: string; now: number }) {
   migrateWatchJobs(db);
   const agentById = new Map(agents.map(agent => [agent.id, agent]));
-  let rows = ownerJobs(db, owner, agents);
+  const allRows = ownerJobs(db, owner, agents);
+  let rows = allRows;
   if (options.agent) rows = rows.filter(row => safeJson(row.payload).agentId === options.agent || (row.owner === owner && row.kind === "system-task"));
   if (options.kind) rows = rows.filter(row => row.kind === options.kind);
   const candidateRows = db.prepare<[number], TaskRow>(`SELECT j.rowid,j.id,j.kind,j.key,j.payload,j.state,j.priority,j.run_after,j.attempts,j.max_attempts,j.last_error,j.result,j.created_at,j.updated_at,j.fair_key,j.owner,
@@ -97,6 +148,20 @@ export function taskQueue(db: Database.Database, owner: string, agents: readonly
   const position = new Map(forecast.map((item, i) => [item.id, i + 1]));
   const dueOrder = new Map(forecast.map(item => [item.id, item]));
   const deferredById = new Map(deferred.map(item => [item.id, item.reason]));
+  // Attempt history (kept for the retention period): retries resolved by a later success, and
+  // whether a pending job is waiting for a retry or only deferred.
+  const runFacts = new Map<string, RunFacts>();
+  for (const run of db.prepare<[string], { job_id: string; status: string }>("SELECT job_id,status FROM xiagent_run WHERE owner=? AND job_id IS NOT NULL ORDER BY started_at, attempt").all(owner)) {
+    const facts = runFacts.get(run.job_id) ?? { retried: 0, latest: null };
+    if (run.status === "retrying") facts.retried++;
+    facts.latest = run.status;
+    runFacts.set(run.job_id, facts);
+  }
+  const lastSuccess = new Map<string, number>();
+  for (const row of allRows) {
+    const subject = row.state === "done" && finishedOutcome(row) !== "warning" ? subjectOf(row.kind, safeJson(row.payload)) : null;
+    if (subject) lastSuccess.set(subject, Math.max(lastSuccess.get(subject) ?? 0, row.updated_at));
+  }
   const rowViews = rows.map(row => {
     const payload = safeJson(row.payload);
     const status = taskStatus(row, options.now);
@@ -105,16 +170,24 @@ export function taskQueue(db: Database.Database, owner: string, agents: readonly
     const computedPriority = row.priority + (row.kind === "draft-candidate" ? 9 : 0);
     const score = due?.score ?? computedPriority;
     const rank = row.override_priority;
+    // System agents are shared instance identities, but their jobs are visible only to the
+    // requesting owner. Verify both fixed registry fields before exposing the identity.
+    const systemAgent = row.owner === owner && row.kind === "system-task" && typeof payload.kind === "string" ? systemAgentDefinition(payload.kind) : null;
+    const subject = subjectOf(row.kind, payload);
+    const superseded = !!subject && (lastSuccess.get(subject) ?? 0) > row.updated_at;
     const view: TaskView = {
-      id: row.id, kind: row.kind, title: title(db, owner, row.kind, payload), agentId: typeof payload.agentId === "string" && agentById.has(payload.agentId) ? payload.agentId : null,
+      id: row.id, kind: row.kind, title: title(db, owner, row.kind, payload), agentId: typeof payload.agentId === "string" && (agentById.has(payload.agentId) || systemAgent?.id === payload.agentId) ? payload.agentId : null,
       status: delayed && status === "pending" ? "scheduled" : status, trigger: typeof payload.trigger === "string" ? payload.trigger : "calendar",
       computed: { priority: row.priority, score, band: due?.band ?? Math.floor(score / 5) },
       override: row.manual_rank !== null || rank !== null || row.held_at !== null ? { rank: row.manual_rank, priority: rank === -5 ? "low" : rank === 5 ? "high" : rank === 0 ? "normal" : null, heldAt: row.held_at, updatedAt: row.override_at ?? row.updated_at } : null,
       position: position.get(row.id) ?? null,
       reasons: due ? due.reasons.map(code => ({ code, label: REASONS[code] })) : delayed ? [{ code: "order", label: delayed }] : [],
       runAfter: row.run_after, createdAt: row.created_at, updatedAt: row.updated_at, attempts: row.attempts, maxAttempts: row.max_attempts,
-      lastError: row.last_error, outcome: (safeJson(row.result).outcome as string | undefined) ?? null,
-      actions: status === "pending" || status === "held" ? (PILOTABLE.has(row.kind) && (row.kind !== "system-task" || ["manual", "review"].includes(String(payload.trigger))) ? ["move", "top", "priority", ...(status === "held" ? ["release"] : ["hold"]), "cancel", ...(row.manual_rank !== null || row.override_priority !== null ? ["restore"] : [])] : []) : [],
+      // Handler errors and results may contain model output or private context. Only a current,
+      // definitive failure is indicated; the fixed reason is in `result`.
+      lastError: status === "failed" ? "Une erreur a été enregistrée." : null,
+      result: taskResult(row, status, runFacts.get(row.id), superseded),
+      actions: (status === "pending" || status === "held") && row.run_after <= options.now ? (PILOTABLE.has(row.kind) && (row.kind !== "system-task" || ["manual", "review"].includes(String(payload.trigger))) ? ["move", "top", "priority", ...(status === "held" ? ["release"] : ["hold"]), "cancel", ...(row.manual_rank !== null || row.override_priority !== null ? ["restore"] : [])] : []) : [],
     };
     return view;
   });

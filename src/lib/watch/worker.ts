@@ -8,6 +8,7 @@ import type { PublicationStore } from "../publications/store";
 import { createJobQueue, retryDelay, PRIORITY, type ConcurrencyLimit, type Job, type JobQueue } from "./jobs";
 import { DIFFUSION_KIND, SYSTEM_TASK_KIND } from "./orchestrator";
 import { activeGrants, admit, catchUp, classifyError, drainLimits, finishRun, globalRetentionDays, INFERENCE_KINDS, jobAgent, jobTrigger, OUTAGE_MS, purgeRuns, startRun, type Admission } from "./orchestrator";
+import { withSteps } from "./steps";
 import { agentSchedule, publishOpen, watchOpen } from "../xiagents/schedule";
 export { PRIORITY };
 import { collectHandler, discoverHandler, planDiscovery } from "./collect";
@@ -93,7 +94,7 @@ export async function drainJobs({ queue, handlers, leaseMs = 5 * 60_000, maxJobs
         // Codes only on task.end (type, code, kind, cause): a handler's message may carry private text.
         let failure: Pick<ReturnType<typeof diagnoseError>, "errorType" | "errorCode" | "errorKind" | "cause"> | undefined;
         try {
-          const work = Promise.resolve().then(() => handlers[job.kind](job));
+          const work = Promise.resolve().then(() => runId ? withSteps(control!.db, runId, job.attempts, clock, () => handlers[job.kind](job)) : handlers[job.kind](job));
           work.catch(() => {});
           const result = await Promise.race([work, interrupted]);
           if (result.status === "done" && ["evaluate-story", "draft-candidate"].includes(job.kind)) editorialDecision((result.result as { outcome?: string } | undefined)?.outcome ?? "");

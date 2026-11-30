@@ -54,6 +54,8 @@ export function itemEnrichments(db: Database.Database, itemId: string): Enrichme
 
 export function targetPending(db: Database.Database, itemIds: string[]) {
   if (!itemIds.length) return false;
+  // Evaluations read this before any enrichment ran (fresh install, re-evaluation, worker without enrichment handler).
+  migrateEnrichment(db);
   const placeholders = itemIds.map(() => "?").join(",");
   return !!db.prepare(`SELECT 1 FROM watch_item_enrichment l WHERE l.item_id IN (${placeholders})
     AND EXISTS (SELECT 1 FROM watch_job j WHERE j.kind='enrich-item' AND j.state IN ('pending','running') AND json_extract(j.payload,'$.target.kind')=l.target_kind AND json_extract(j.payload,'$.target.key')=l.target_key) LIMIT 1`).get(...itemIds);

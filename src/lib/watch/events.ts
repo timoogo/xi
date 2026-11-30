@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { stepInference } from "./steps";
 import { createHash } from "node:crypto";
 import type { Job } from "./jobs";
 import type { LLMBinding } from "./llm-binding";
@@ -115,7 +116,12 @@ export function observeBinding(binding: LLMBinding): LLMBinding {
   if (!binding.ok) return binding;
   return { ...binding, inference: { async complete(request) {
     const scope = scopes.getStore();
-    if (!scope?.observer || scope.closed) return binding.inference.complete(request);
+    if (!scope?.observer || scope.closed) {
+      // No observer: the step still learns its model and duration.
+      const started = performance.now();
+      try { const result = await binding.inference.complete(request); stepInference(binding.resolved.model, request.stage, performance.now() - started, "success"); return result; }
+      catch (error) { stepInference(binding.resolved.model, request.stage, performance.now() - started, diagnoseError(error).errorKind === "timeout" ? "timeout" : "error"); throw error; }
+    }
     const started = performance.now();
     const context = { ...scope.context, model: binding.resolved.model, timeoutMs: binding.resolved.options.timeoutMs, stage: request.stage, maxTokens: generationLimit(binding.resolved.options.maxTokens, request.stage) };
     const send = (event: WatchEvent) => { if (!scope.closed) emit(scope.observer, { ...context, ...event }); };
@@ -126,6 +132,7 @@ export function observeBinding(binding: LLMBinding): LLMBinding {
       ended = true;
       clearInterval(timer);
       scope.cleanups.delete(interrupt);
+      stepInference(binding.resolved.model, request.stage, performance.now() - started, status);
       send({ event: "llm.end", status, durationMs: Math.round(performance.now() - started), level: status === "success" ? "info" : "warn", ...diagnosis });
     };
     const interrupt = () => finish("interrupted");
