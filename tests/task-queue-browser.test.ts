@@ -200,6 +200,8 @@ test("task queue: keyboard ordering updates the forecast for the account only", 
   await dialog.getByText("Tâche persistante").waitFor();
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "hidden" });
+  // Radix gives the focus back when the dialog content unmounts, a moment after it is reported hidden.
+  await page.waitForFunction(element => element === document.activeElement, await taskTitle.elementHandle(), { timeout: 5_000 }).catch(() => undefined);
   assert.equal(await taskTitle.evaluate(element => element === document.activeElement), true, "focus returns to the task");
   if (process.env.XI_CAPTURE_SUPERVISION) {
     await page.screenshot({ path: "artifacts/supervision-tasks/list-dark.png", fullPage: true });
