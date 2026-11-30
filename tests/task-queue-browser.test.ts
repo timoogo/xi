@@ -32,10 +32,12 @@ test("task queue: keyboard ordering updates the forecast for the account only", 
   const queue = createJobQueue(db);
   queue.enqueue({ kind: "evaluate-story", key: "key-first", owner: userId, payload: { agentId, storyId: "story-one", trigger: "manual" }, priority: 0 });
   queue.enqueue({ kind: "evaluate-story", key: "key-second", owner: userId, payload: { agentId, storyId: "story-two", trigger: "manual" }, priority: 0 });
-  const failed = queue.enqueue({ kind: "evaluate-story", key: "key-failed", owner: userId, payload: { agentId, title: "Analyse échouée", trigger: "manual" }, priority: 0 }).job;
+  // Evaluations of distinct stories, as the engine enqueues them: a success on one story never
+  // makes another story's failure obsolete, whatever the clock between the two updates.
+  const failed = queue.enqueue({ kind: "evaluate-story", key: "key-failed", owner: userId, payload: { agentId, storyId: "story-failed", title: "Analyse échouée", trigger: "manual" }, priority: 0 }).job;
   db.prepare("UPDATE watch_job SET state = 'failed', last_error = ?, updated_at = ? WHERE id = ?").run("Erreur de test", Date.now(), failed.id);
   // Retried then succeeded: the engine keeps the old last_error on a done job.
-  const recovered = queue.enqueue({ kind: "evaluate-story", key: "key-recovered", owner: userId, payload: { agentId, title: "Analyse rétablie", trigger: "manual" }, priority: 0 }).job;
+  const recovered = queue.enqueue({ kind: "evaluate-story", key: "key-recovered", owner: userId, payload: { agentId, storyId: "story-recovered", title: "Analyse rétablie", trigger: "manual" }, priority: 0 }).job;
   db.prepare("UPDATE watch_job SET state = 'done', attempts = 2, last_error = ?, result = ?, updated_at = ? WHERE id = ?").run("Erreur passée", JSON.stringify({ outcome: "accepted" }), Date.now(), recovered.id);
   // Recorded steps: a first attempt failed at its second step, the second one succeeded.
   let clock = Date.now() - 60_000;
