@@ -8,9 +8,11 @@ import type { PublicationStore } from "../publications/store";
 import { createJobQueue, retryDelay, PRIORITY, type ConcurrencyLimit, type Job, type JobQueue } from "./jobs";
 import { DIFFUSION_KIND, SYSTEM_TASK_KIND } from "./orchestrator";
 import { activeGrants, admit, catchUp, classifyError, drainLimits, finishRun, globalRetentionDays, INFERENCE_KINDS, jobAgent, jobTrigger, OUTAGE_MS, purgeRuns, startRun, type Admission } from "./orchestrator";
+import { withSteps } from "./steps";
 import { agentSchedule, publishOpen, watchOpen } from "../xiagents/schedule";
 export { PRIORITY };
-import { collectHandler, discoverHandler, planCollection, planDiscovery } from "./collect";
+import { collectHandler, discoverHandler, planDiscovery } from "./collect";
+import { planAgentCycles } from "./cycles";
 import { draftHandler, planDrafting } from "./drafting";
 import { evaluateHandler, planEvaluation, purgeCandidates } from "./evaluate";
 import type { BindLLM } from "./llm-binding";
@@ -23,6 +25,8 @@ import { purgeItems } from "./stories";
 import { createPublisher, planAlerts, purgeDecisions, type PublishSettings } from "./publisher";
 import { TopicError } from "../topics/types";
 import { control as ownerCommand } from "../xiagents/control";
+import { enrichItemHandler, planEnrichment } from "./enrichment/service";
+import { purgeEnrichment } from "./enrichment/store";
 
 /** `ready` (wait): the awaited event, rechecked atomically with the wait so a wake-up during the run is never lost. */
 export type HandlerResult = { status: "done"; result?: unknown } | { status: "wait"; until: Date; reason: string; ready?: () => boolean };
@@ -67,6 +71,7 @@ export async function drainJobs({ queue, handlers, leaseMs = 5 * 60_000, maxJobs
         if (admission && !admission.allowed) {
           // Not started: no attempt consumed, no history row (the job did not run).
           const status = queue.wait(job, admission.until, admission.reason) ? "deferred" : "lost";
+          if (status === "deferred") queue.restoreTurn(job.turn);
           summary[status]++;
           scope.emit({ event: "task.end", status, durationMs: Math.round(performance.now() - startedAt), level: "debug" });
           return;
@@ -89,7 +94,7 @@ export async function drainJobs({ queue, handlers, leaseMs = 5 * 60_000, maxJobs
         // Codes only on task.end (type, code, kind, cause): a handler's message may carry private text.
         let failure: Pick<ReturnType<typeof diagnoseError>, "errorType" | "errorCode" | "errorKind" | "cause"> | undefined;
         try {
-          const work = Promise.resolve().then(() => handlers[job.kind](job));
+          const work = Promise.resolve().then(() => runId ? withSteps(control!.db, runId, job.attempts, clock, () => handlers[job.kind](job)) : handlers[job.kind](job));
           work.catch(() => {});
           const result = await Promise.race([work, interrupted]);
           if (result.status === "done" && ["evaluate-story", "draft-candidate"].includes(job.kind)) editorialDecision((result.result as { outcome?: string } | undefined)?.outcome ?? "");
@@ -174,6 +179,7 @@ export function engineHandlers({ db, accounts, topics, publications, sources, fe
     ...windowHandlers({ db, accounts, sources, publications, settings, arbitration, now: clock }),
     "collect-source": collectHandler({ db, sources, fetch, now: clock }),
     "discover-sources": discoverHandler({ db, sources, agents: () => accounts.watchAgents(), fetch, now: clock }),
+    "enrich-item": enrichItemHandler({ db, fetch, now: clock }),
     "evaluate-story": evaluateHandler({ db, accounts, topics, publications, sources, llm: observedLLM, now: clock }),
     "draft-candidate": draftHandler({ db, accounts, topics, publications, llm: observedLLM, now: clock }),
   };
@@ -237,19 +243,19 @@ export async function tick({ db, accounts, sources, handlers, enrichment, review
   }
   const grants = activeGrants(db, clock());
   const watching = running().filter(agent => grants.has(agent.id) || watchOpen(agent, clock()));
-  const lightly = running().filter(agent => !watching.includes(agent) && agentSchedule(agent).majorEvents.enabled);
+  const lightly = running().filter(agent => !watching.includes(agent) && agentSchedule(agent).majorEvents.enabled && (!agent.autonomy || (agent.autonomy.ok && agent.autonomy.values.level !== "manual" && agent.autonomy.values.evaluationStrategy !== "manual")));
 
   let planned = 0;
   const diffusion = !!handlers[DIFFUSION_KIND];
   for (const agent of agents) {
     for (const job of planAgentJobs(agent, now(), { queue: diffusion })) {
-      if (handlers[job.kind] && queue.enqueue({ kind: job.kind, key: job.key, payload: job.payload, runAfter: job.runAfter.getTime(), maxAttempts: 3 }).created) planned++;
+      if (handlers[job.kind] && queue.enqueue({ kind: job.kind, key: job.key, payload: job.payload, owner: agent.owner, runAfter: job.runAfter.getTime(), maxAttempts: 3 }).created) planned++;
     }
   }
-  if (sources && handlers["collect-source"]) planned += planCollection(db, queue, await sources.collectable(), [...watching, ...lightly], clock());
+  if (sources || handlers["evaluate-story"]) planned += planAgentCycles(db, queue, sources ? await sources.collectable() : [], watching, lightly, canEvaluate, clock(), { collect: true, fetch: !!sources && !!handlers["collect-source"], evaluate: !!handlers["evaluate-story"], grants, env: process.env });
+  if (sources && handlers["enrich-item"]) planned += await planEnrichment(db, queue, accounts, sources, watching.filter(canEvaluate), clock(), process.env);
   if (handlers["discover-sources"]) planned += planDiscovery(queue, watching, clock());
   if (handlers["evaluate-story"]) {
-    planned += planEvaluation(db, queue, watching, canEvaluate, clock(), { grants });
     planned += planEvaluation(db, queue, lightly, canEvaluate, clock(), { major: true });
   }
   if (handlers["draft-candidate"]) {
@@ -277,9 +283,10 @@ export async function tick({ db, accounts, sources, handlers, enrichment, review
   // What this pass published or withdrew (alerts, windows) leaves the queue now, not at the next pass.
   if (handlers["publication-window"] || diffusion) syncEditorialQueue(db, clock());
   const purged = queue.purge(30 * 86_400_000);
+  const purgedEnrichment = purgeEnrichment(db, clock());
   const purgedItems = sources ? purgeItems(db, clock()) + purgeCandidates(db, clock()) + purgeDecisions(db, clock()) : 0;
   const purgedRuns = purgeRuns(db, agents, clock(), retentionDays);
-  const summary = { planned, ...drained, resumed: resumed.length, caughtUp, purged, purgedItems, purgedRuns, queue: queue.counts() };
+  const summary = { planned, ...drained, resumed: resumed.length, caughtUp, purged, purgedEnrichment, purgedItems, purgedRuns, queue: queue.counts() };
   recordWorker(db, { at: clock(), summary });
   emit(observer, { event: "worker.end", ...drained, durationMs: Math.round(performance.now() - startedAt) });
   return summary;

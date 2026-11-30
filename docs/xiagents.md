@@ -198,6 +198,26 @@ périmètre et charte. Section « Historique d’exécution » avec page de dét
 (`/dashboard/xiagents/<id>/runs/<runId>`) : journal, résultat, sources
 examinées, affirmations et décisions éditoriales liées.
 
+## Configuration de l’enrichissement des sources
+
+La configuration `enrichment` est résolue par couche : valeurs natives,
+plafonds d’installation, compte, puis ΞAgent. Elle est désactivée par défaut
+(`strategy: "never"`). Le propriétaire peut l’activer pour un agent avec
+`fallback` ou `always` ; les fournisseurs `page`, `crossref` et `europepmc`
+peuvent être désactivés dans `providers`.
+
+L’API générique existante permet de lire la valeur effective et chaque couche :
+
+- `GET /api/config/enrichment?agent=<id>`
+- `PATCH /api/xiagents/<id>/config/enrichment` avec un `ConfigPatch`, par
+  exemple `{"revision":null,"set":{"strategy":"fallback"}}`.
+
+La réponse expose `effective` (valeurs et origine de chaque champ) ainsi que
+`layers`. Une configuration de compte peut être modifiée avec
+`PATCH /api/account/config/enrichment`. L’enrichissement n’a pas encore de
+contrôle de configuration au niveau du compte dans l’interface ; le contrôle
+agent est disponible dans la section Veille de sa page.
+
 ## Veille autonome
 
 Le moteur de veille et la politique de publication par agent (activation,

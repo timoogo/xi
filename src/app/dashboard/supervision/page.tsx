@@ -2,6 +2,9 @@ import Link from "next/link";
 import { PageHeader } from "@/components/page-header";
 import { SupervisionFilters } from "@/components/xiagents/supervision/supervision-filters";
 import { ActivityList, DayTimeline, Empty, MonthHeatmap, QueueList } from "@/components/xiagents/supervision/supervision-views";
+import { TaskQueue } from "@/components/xiagents/supervision/task-queue";
+import { systemAgentSummaries } from "@/lib/xiagents/server";
+import { agentActivity, busyAgents } from "@/lib/xiagents/avatar";
 import { getAccountStore } from "@/lib/accounts/server";
 import { getAppDatabase } from "@/lib/auth";
 import { getCurrentUser } from "@/lib/current-user";
@@ -35,6 +38,13 @@ export default async function SupervisionPage({ searchParams }: { searchParams: 
     agents: data.agents.map(agent => ({ value: agent.id, label: `@${agent.handle}` })),
     topics: usedTopics.map(id => ({ value: id, label: `#${names.topics.get(id) ?? "Topic indisponible"}` })),
   };
+  const busy = data.view === "tasks" ? busyAgents(getAppDatabase(), data.agents.map(agent => agent.id)) : new Set<string>();
+  const taskAgents = data.view === "tasks" ? await Promise.all(data.agents.map(async agent => {
+    const watchAgent = agents.find(item => item.id === agent.id && item.owner === user.id)!;
+    const avatar = await accounts.avatar(user.id, agent.id);
+    return { value: agent.id, label: `@${agent.handle}`, bloub: { config: avatar.config, activity: agentActivity({ active: watchAgent.active, watching: watchAgent.watch.policy.enabled && !watchAgent.watch.policy.paused, busy: busy.has(agent.id) }) } };
+  })) : [];
+  if (data.view === "tasks") taskAgents.push(...(await systemAgentSummaries(user.id)).map(agent => ({ value: agent.id, label: `@${agent.handle}`, bloub: agent.bloub })));
   const filtered = !!(params.agent || params.topic);
   return <>
     {header}
@@ -56,6 +66,10 @@ export default async function SupervisionPage({ searchParams }: { searchParams: 
             <p className="text-xs text-muted-foreground">Vue en lecture seule : les contenus prêts sont publiés par le diffuseur central, dans les fenêtres de publication et après tous les contrôles.</p>
             {data.rows.length ? <QueueList rows={data.rows} timeZone={data.timeZone} names={names} params={params} />
               : <Empty>{data.state ? `Aucun contenu à l’état « ${QUEUE_STATE_LABELS[data.state]} »${filtered ? " pour cette sélection" : ""}.` : "La queue éditoriale est vide : aucun brouillon validé n’attend de publication."}</Empty>}
+          </section>
+          : data.view === "tasks" ? <section aria-labelledby="supervision-tasks" className="space-y-3">
+            <h2 id="supervision-tasks" className="text-lg font-bold">Tâches de mes ΞAgents</h2>
+            <TaskQueue data={data} params={params} filterState={params.state} agents={taskAgents} />
           </section>
           : <section aria-labelledby="supervision-activity" className="space-y-3">
             <h2 id="supervision-activity" className="text-lg font-bold">Exécutions et décisions</h2>

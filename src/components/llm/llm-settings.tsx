@@ -2,7 +2,7 @@
 import { useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { mergeInferenceOptions, type InferenceOptions, type InstanceDependencies, type InstanceInput, type InstancesResponse, type LLMInstance } from "@/lib/llm/types";
+import { mergeInferenceOptions, resolveInferenceOptionsDetailed, type InferenceOptions, type InstanceDependencies, type InstanceInput, type InstancesResponse, type LLMInstance } from "@/lib/llm/types";
 import { InstanceCard, type InstanceAction } from "./instance-card";
 import { ModelPicker } from "./model-picker";
 import { OptionsFields } from "./options-fields";
@@ -165,7 +165,7 @@ export function InstanceForm({ form, onChange, onSubmit, onCancel, busy, models,
         <p id={`${id}-model-hint`} className="text-xs text-muted-foreground">{models ? "Modèles découverts lors du dernier test." : "Enregistrez puis testez la connexion pour choisir parmi les modèles installés ; vous pouvez aussi saisir un nom."}</p></div>
     </div>
     <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={form.enabled} onChange={event => set({ enabled: event.target.checked })} />Activée</label>
-    <OptionsFields value={form.options} onChange={options => set({ options })} inherited={mergeInferenceOptions()} inheritedFrom="valeurs par défaut de Ξ" disabled={busy} />
+    <OptionsFields value={form.options} onChange={options => set({ options })} inherited={mergeInferenceOptions()} inheritedFrom="valeurs par défaut de Ξ" details={resolveInferenceOptionsDetailed({ instance: form.options })} disabled={busy} />
     <div className="flex flex-wrap gap-2">
       <Button type="submit" size="sm" disabled={busy || !form.name.trim() || !form.key.trim() || !form.baseUrl.trim()}>{editing ? "Enregistrer" : "Ajouter"}</Button>
       <Button type="button" size="sm" variant="ghost" onClick={onCancel}>Annuler</Button>

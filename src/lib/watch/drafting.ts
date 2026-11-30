@@ -16,7 +16,9 @@ import { bindSafely, describeLLM, type BindLLM, type LLMBinding } from "./llm-bi
 import { PRIORITY, type JobQueue } from "./jobs";
 import { MAX_AGE } from "./publisher";
 import { isOfficialUrl } from "./sources";
-import type { Handler } from "./worker";
+import { step, stepOutcome } from "./steps";
+import { HELD_REASONS, type HeldCode } from "../xiagents/outcomes";
+import type { Handler, HandlerResult } from "./worker";
 
 /**
  * Drafting: a verified candidate becomes a private Markdown draft written by the local model from
@@ -42,7 +44,8 @@ export const consistencySchema = z.object({
 
 export type DraftClaim = {
   label: string; text: string; kind: string; attribution: string | null; status: string;
-  quotes: { itemId?: string; publisher?: string; quote: string; url?: string }[];
+  id?: string; independent?: number;
+  quotes: { itemId?: string; publisher?: string; quote: string; url?: string; lineage?: number; official?: boolean; trust?: string; provenance?: unknown }[];
 };
 const ESTABLISHED = new Set(["corroborated", "primary"]);
 const USABLE = new Set(["corroborated", "primary", "qualified"]);
@@ -121,8 +124,11 @@ export function planDrafting(db: Database.Database, queue: JobQueue, agents: Wat
   migrateWatchCandidates(db);
   let planned = 0;
   for (const agent of runningAgents(agents).filter(ready)) {
-    const rows = db.prepare<[string], { story_id: string; story_version: number; lane: string }>(`SELECT story_id, story_version, lane FROM watch_candidate WHERE agent_id = ? AND status = 'accepted' AND lane IN (${major ? "'immediate'" : "'night', 'immediate'"})`).all(agent.id);
-    for (const row of rows) if (!tooOld(db, agent.owner, row.story_id, row.lane, now) && queue.enqueue({ kind: "draft-candidate", key: `draft-candidate:${agent.id}:${row.story_id}:${row.story_version}`, payload: { agentId: agent.id, storyId: row.story_id, version: row.story_version, ...(major ? { trigger: "major-event" } : {}) }, runAfter: now, maxAttempts: 3, priority: major ? PRIORITY.major : PRIORITY.ordinary }).created) planned++;
+    if (agent.autonomy && !agent.autonomy.ok) continue;
+    const level = agent.autonomy?.values.level ?? "autonomous";
+    if (level === "manual") continue;
+    const rows = db.prepare<[string], { story_id: string; story_version: number; lane: string; importance: number | null }>(`SELECT story_id, story_version, lane, importance FROM watch_candidate WHERE agent_id = ? AND status = 'accepted' AND lane IN (${major ? "'immediate'" : "'night', 'immediate'"})`).all(agent.id);
+    for (const row of rows) if ((level === "autonomous" || row.lane === "immediate" || (row.importance ?? 0) >= agent.watch.policy.alertThreshold) && !tooOld(db, agent.owner, row.story_id, row.lane, now) && queue.enqueue({ kind: "draft-candidate", key: `draft-candidate:${agent.id}:${row.story_id}:${row.story_version}`, owner: agent.owner, payload: { agentId: agent.id, storyId: row.story_id, version: row.story_version, ...(major ? { trigger: "major-event" } : {}) }, runAfter: now, maxAttempts: 3, priority: major ? PRIORITY.major : PRIORITY.ordinary }).created) planned++;
   }
   return planned;
 }
@@ -136,11 +142,11 @@ export function prepareDraft(db: Database.Database, queue: JobQueue, agent: Watc
   const row = db.prepare<[string, string], { status: string; story_version: number }>("SELECT status, story_version FROM watch_candidate WHERE agent_id = ? AND story_id = ?").get(agent.id, storyId);
   if (!row) throw new TopicError("Information introuvable.", 404);
   if (row.status !== "accepted") throw new TopicError("Seules les informations vérifiées et retenues peuvent préparer une publication.", 409);
-  queue.enqueue({ kind: "draft-candidate", key: `draft-candidate:manual:${runId}`, payload: { agentId: agent.id, storyId, version: row.story_version, trigger: "manual" }, runAfter: now, maxAttempts: 3, priority: PRIORITY.manual });
+  queue.enqueue({ kind: "draft-candidate", key: `draft-candidate:manual:${runId}`, owner: agent.owner, payload: { agentId: agent.id, storyId, version: row.story_version, trigger: "manual" }, runAfter: now, maxAttempts: 3, priority: PRIORITY.manual });
 }
 
 type CandidateRow = { story_id: string; story_version: number; status: string; lane: string | null; topic_id: string | null; relevance: number | null; novelty: number | null; importance: number | null; related_publication_id: string | null; data: string; prompt_version: string };
-type ClaimRow = { text: string; kind: string; attribution: string | null; status: string; evidence: string };
+type ClaimRow = { id: string; text: string; kind: string; attribution: string | null; status: string; evidence: string; independent_count: number };
 type Attempt = { format: string; messages: number; problems: string[] };
 type Drafting = { attempts: Attempt[]; final?: DraftOutput; declined?: string };
 
@@ -150,7 +156,13 @@ export type DraftFormat = "post" | "thread";
 type DraftData = Record<string, unknown> & { title?: string; drafting?: Drafting; draft?: { id: string }; weeklySelected?: boolean };
 export type DraftWriteResult =
   | { outcome: "drafted"; id: string; revision: string; format: DraftFormat; messages: number }
-  | { outcome: "held"; reason: string };
+  /** `code`: stable reason (xiagents/outcomes.ts `HELD_REASONS`); `reason`: the detailed human sentence. */
+  | { outcome: "held"; code: HeldCode; reason: string };
+/** A held result, recorded on the current step: a normal refusal, or a warning when it needs someone. */
+function held(code: HeldCode, reason: string): DraftWriteResult {
+  stepOutcome({ state: HELD_REASONS[code].attention ? "warning" : "refused", reason: HELD_REASONS[code].label, result: { code } });
+  return { outcome: "held", code, reason };
+}
 type WriteDeps = { db: Database.Database; accounts: AccountStore; topics: TopicStore; publications: PublicationStore; now: () => number };
 
 /**
@@ -167,125 +179,186 @@ export async function writeCandidateDraft({ db, accounts, topics, publications, 
   drafting: Drafting; data: DraftData; format?: DraftFormat; persist: () => void;
 }): Promise<DraftWriteResult> {
   const agentId = agent.id;
-  const limits = agentFormat(db, agent);
-  if (!limits.ok) return { outcome: "held", reason: `Limites de publication incohérentes : ${limits.problems.join(" ")}` };
-  const { format: rules } = limits;
-  if (format === "thread" && !rules.threads) return { outcome: "held", reason: "Les threads sont désactivés pour ce ΞAgent : choisissez un post ou réactivez-les dans la section Publications." };
+  const checked = await step("limits", "Limites de publication", () => {
+    const limits = agentFormat(db, agent);
+    if (!limits.ok) return held("limits-invalid", `Limites de publication incohérentes : ${limits.problems.join(" ")}`);
+    stepOutcome({ result: { format: format ?? "auto", threads: limits.format.threads, autoFormat: limits.format.autoFormat, maxAttempts: 1 + limits.format.correctionAttempts } });
+    if (format === "thread" && !limits.format.threads) return held("threads-disabled", "Les threads sont désactivés pour ce ΞAgent : choisissez un post ou réactivez-les dans la section Publications.");
+    return limits.format;
+  });
+  if ("outcome" in checked) return checked;
+  const rules = checked;
   const imposed = format;
   // Threads off or automatic choice off: the autonomous circuit writes posts only.
   if (!format && !(rules.threads && rules.autoFormat)) format = "post";
   const maxAttempts = 1 + rules.correctionAttempts;
   const { inference, resolved } = binding;
   const model = resolved.model;
-  const claims: DraftClaim[] = db.prepare<[string, string], ClaimRow>("SELECT text, kind, attribution, status, evidence FROM watch_claim WHERE agent_id = ? AND story_id = ? ORDER BY position").all(agentId, storyId)
-    .filter(claim => USABLE.has(claim.status))
-    .map((claim, i) => ({ label: `A${i + 1}`, text: claim.text, kind: claim.kind, attribution: claim.attribution, status: claim.status, quotes: (JSON.parse(claim.evidence) as { quotes: DraftClaim["quotes"] }).quotes }));
-  if (!claims.some(claim => ESTABLISHED.has(claim.status))) return { outcome: "held", reason: "Aucune affirmation établie à rédiger." };
-  // A thread needs distinct verified claims, one new per message: never padded.
-  if (format === "thread" && claims.length < rules.minThreadMessages) return { outcome: "held", reason: `Un thread demande au moins ${rules.minThreadMessages} affirmations vérifiées distinctes ; cette information n’en a que ${claims.length}. Choisissez un post.` };
-  if (drafting.declined) return { outcome: "held", reason: `Aucune publication : ${drafting.declined}` };
+  const loaded = await step("claims", "Chargement des affirmations vérifiées", () => {
+    const claims: DraftClaim[] = db.prepare<[string, string], ClaimRow>("SELECT id, text, kind, attribution, status, evidence, independent_count FROM watch_claim WHERE agent_id = ? AND story_id = ? ORDER BY position").all(agentId, storyId)
+      .filter(claim => USABLE.has(claim.status))
+      .map((claim, i) => ({ label: `A${i + 1}`, id: claim.id, independent: claim.independent_count, text: claim.text, kind: claim.kind, attribution: claim.attribution, status: claim.status, quotes: (JSON.parse(claim.evidence) as { quotes: DraftClaim["quotes"] }).quotes }));
+    stepOutcome({ result: { claims: claims.length, established: claims.filter(claim => ESTABLISHED.has(claim.status)).length, format: format ?? "auto" } });
+    if (!claims.some(claim => ESTABLISHED.has(claim.status))) return held("no-established-claim", "Aucune affirmation établie à rédiger.");
+    // A thread needs distinct verified claims, one new per message: never padded.
+    if (format === "thread" && claims.length < rules.minThreadMessages) return held("thread-too-short", `Un thread demande au moins ${rules.minThreadMessages} affirmations vérifiées distinctes ; cette information n’en a que ${claims.length}. Choisissez un post.`);
+    if (drafting.declined) return held("declined", `Aucune publication : ${drafting.declined}`);
+    return claims;
+  }, { dependsOn: ["limits"] });
+  if (!Array.isArray(loaded)) return loaded;
+  const claims = loaded;
 
+  // The step whose text the final checks read: the last drafting attempt of this run, or the reused text.
+  let lastDraft = drafting.final ? "drafting" : "";
   if (!drafting.final) {
-    const account = await accounts.getOwned(agent.owner, agentId);
-    const topic = (await topics.list()).find(item => item.id === candidate.topic_id);
+    const context = await step("context", "Profil et sujet du ΞAgent", async () => {
+      const account = await accounts.getOwned(agent.owner, agentId);
+      const topic = (await topics.list()).find(item => item.id === candidate.topic_id);
+      return { account, topic };
+    });
+    const { account, topic } = context;
     const settings = account.editorial?.settings;
     const established = claims.filter(claim => ESTABLISHED.has(claim.status));
     const threadMax = Math.min(rules.maxThreadMessages, claims.length);
+    const firstAttempt = drafting.attempts.length;
     for (let attempt = drafting.attempts.length; attempt < maxAttempts && !drafting.final && !drafting.declined; attempt++) {
       // Free format, last of several attempts: a shorter post from established claims only. An imposed format is kept.
       const forcePost = format === "post" || (!format && maxAttempts > 1 && attempt === maxAttempts - 1);
       const usable = !format && forcePost ? established : claims;
       const feedback = drafting.attempts.at(-1)?.problems ?? [];
-      const output = await askJson(inference, { model, system: SYSTEM, stage: "draft", prompt: [
-        `Tu rédiges pour le ΞAgent « ${account.name} » (@${account.handle}). Sujet : ${topic?.name ?? "sujet"} — ${topic?.scope ?? ""}`,
-        `Charte : ${CHARTER}`,
-        // The agent's own perimeter and charter, when its owner wrote them; they never relax the common charter.
-        agent.profile?.charter ? `Charte propre au ΞAgent (en plus de la charte commune) : ${agent.profile.charter}` : "",
-        agent.profile?.perimeter ? `Périmètre éditorial du ΞAgent : ${agent.profile.perimeter}` : "",
-        settings ? `Style : ton ${settings.tone} ; structure ${settings.structure} ; profondeur ${settings.depth} ; public ${settings.audience}.` : "",
-        `Affirmations vérifiées, seule matière autorisée :\n${usable.map(describeClaim).join("\n")}`,
-        "Règles : une seule actualité. N’ajoute aucun fait, chiffre, nom, date, citation ou URL absent de ces affirmations ; n’utilise pas tes connaissances. Les déclarations restent attribuées (« selon… », « a déclaré… ») ; hypothèses et interprétations restent présentées comme telles. Markdown simple, sans lien ni section « Sources » : Ξ les ajoute. Chaque message liste les affirmations qu’il utilise.",
-        `Longueurs, comptées en caractères, espaces compris : un post fait au plus ${rules.maxPostChars} caractères (idéalement ${rules.targetPostMin} à ${rules.targetPostMax}) ; chaque message d’un thread fait au plus ${rules.maxThreadMessageChars} caractères. Ne dépasse jamais ces limites ; n’allonge jamais un texte pour atteindre une longueur : un texte plus court et exact vaut mieux.`,
-        format === "thread" ? `Format imposé par le propriétaire : thread de ${rules.minThreadMessages} à ${threadMax} messages, chacun apportant au moins une affirmation nouvelle.`
-          : forcePost ? `Format imposé${imposed ? " par le propriétaire" : ""} : post, un seul message.`
-          : `Choisis le format : post (un message) si l’information s’explique clairement dans la limite ; thread de ${rules.minThreadMessages} à ${threadMax} messages seulement si elle est complexe et que des affirmations distinctes justifient un approfondissement : chaque message apporte au moins une affirmation nouvelle, jamais plus de messages que d’affirmations, aucun remplissage.`,
-        "Si l’information est insuffisante, redondante ou sans intérêt pour ce ΞAgent, ne rédige rien et réponds {\"format\": \"none\", \"reason\": \"…\"}.",
-        data.weeklySelected ? "Contexte : bilan hebdomadaire de ce seul sujet, à partir des affirmations ci-dessus ; n’y ajoute aucun autre sujet." : "",
-        feedback.length ? `Corrige ces problèmes de la version précédente :\n${feedback.map(problem => `- ${problem}`).join("\n")}` : "",
-        "Format : {\"format\": \"post\" | \"thread\", \"summary\": \"résumé en une phrase\", \"messages\": [{\"text\": \"…\", \"claims\": [\"A1\"]}]}",
-      ].filter(Boolean).join("\n\n") }, draftAnswerSchema);
-      if (output.format === "none") {
-        drafting.declined = output.reason;
+      const key = `draft-${attempt + 1}`;
+      const declined = await step(key, `Rédaction (essai ${attempt + 1})`, async () => {
+        const output = await askJson(inference, { model, system: SYSTEM, stage: "draft", prompt: [
+          `Tu rédiges pour le ΞAgent « ${account.name} » (@${account.handle}). Sujet : ${topic?.name ?? "sujet"} — ${topic?.scope ?? ""}`,
+          `Charte : ${CHARTER}`,
+          // The agent's own perimeter and charter, when its owner wrote them; they never relax the common charter.
+          agent.profile?.charter ? `Charte propre au ΞAgent (en plus de la charte commune) : ${agent.profile.charter}` : "",
+          agent.profile?.perimeter ? `Périmètre éditorial du ΞAgent : ${agent.profile.perimeter}` : "",
+          settings ? `Style : ton ${settings.tone} ; structure ${settings.structure} ; profondeur ${settings.depth} ; public ${settings.audience}.` : "",
+          `Affirmations vérifiées, seule matière autorisée :\n${usable.map(describeClaim).join("\n")}`,
+          "Règles : une seule actualité. N’ajoute aucun fait, chiffre, nom, date, citation ou URL absent de ces affirmations ; n’utilise pas tes connaissances. Les déclarations restent attribuées (« selon… », « a déclaré… ») ; hypothèses et interprétations restent présentées comme telles. Markdown simple, sans lien ni section « Sources » : Ξ les ajoute. Chaque message liste les affirmations qu’il utilise.",
+          `Longueurs, comptées en caractères, espaces compris : un post fait au plus ${rules.maxPostChars} caractères (idéalement ${rules.targetPostMin} à ${rules.targetPostMax}) ; chaque message d’un thread fait au plus ${rules.maxThreadMessageChars} caractères. Ne dépasse jamais ces limites ; n’allonge jamais un texte pour atteindre une longueur : un texte plus court et exact vaut mieux.`,
+          format === "thread" ? `Format imposé par le propriétaire : thread de ${rules.minThreadMessages} à ${threadMax} messages, chacun apportant au moins une affirmation nouvelle.`
+            : forcePost ? `Format imposé${imposed ? " par le propriétaire" : ""} : post, un seul message.`
+            : `Choisis le format : post (un message) si l’information s’explique clairement dans la limite ; thread de ${rules.minThreadMessages} à ${threadMax} messages seulement si elle est complexe et que des affirmations distinctes justifient un approfondissement : chaque message apporte au moins une affirmation nouvelle, jamais plus de messages que d’affirmations, aucun remplissage.`,
+          "Si l’information est insuffisante, redondante ou sans intérêt pour ce ΞAgent, ne rédige rien et réponds {\"format\": \"none\", \"reason\": \"…\"}.",
+          data.weeklySelected ? "Contexte : bilan hebdomadaire de ce seul sujet, à partir des affirmations ci-dessus ; n’y ajoute aucun autre sujet." : "",
+          feedback.length ? `Corrige ces problèmes de la version précédente :\n${feedback.map(problem => `- ${problem}`).join("\n")}` : "",
+          "Format : {\"format\": \"post\" | \"thread\", \"summary\": \"résumé en une phrase\", \"messages\": [{\"text\": \"…\", \"claims\": [\"A1\"]}]}",
+        ].filter(Boolean).join("\n\n") }, draftAnswerSchema);
+        if (output.format === "none") {
+          drafting.declined = output.reason;
+          persist();
+          return held("model-declined", `Aucune publication : le modèle juge l’information insuffisante, redondante ou non pertinente (${output.reason}).`);
+        }
+        // Format and lengths first: they are the cheapest to fix and the model's feedback is precise.
+        let problems = [...checkFormat(output.messages.map(message => message.text), rules), ...checkDraft(output, usable)];
+        const wanted = format ?? (forcePost ? "post" : null);
+        if (wanted === "post" && output.messages.length !== 1) problems = ["Un post était imposé.", ...problems];
+        if (wanted === "thread" && (output.format !== "thread" || output.messages.length < 2)) problems = ["Un thread était imposé.", ...problems];
+        const reviewed = !problems.length;
+        if (!problems.length) {
+          const byLabel = new Map(usable.map(claim => [claim.label, claim]));
+          const review = await askJson(inference, { model, system: SYSTEM, stage: "consistency", prompt: `Vérifie chaque message : chaque phrase doit être soutenue par les citations des affirmations qu’il utilise, sans ajout ; les déclarations doivent rester attribuées, les hypothèses et interprétations signalées.\n\n${output.messages.map((message, i) => `Message ${i + 1} :\n${message.text}\nCitations : ${message.claims.flatMap(label => byLabel.get(label)?.quotes ?? []).map(quote => `« ${quote.quote} »`).join(" ; ")}`).join("\n\n")}\n\nFormat : {"messages": [{"index": 1, "supported": true, "problems": []}]}` }, consistencySchema);
+          problems = review.messages.filter(entry => !entry.supported).map(entry => `Message ${entry.index} non soutenu par ses citations${entry.problems.length ? ` : ${entry.problems.join(" ; ")}` : "."}`);
+        }
+        drafting.attempts.push({ format: output.format, messages: output.messages.length, problems });
+        if (!problems.length) drafting.final = output;
         persist();
-        return { outcome: "held", reason: `Aucune publication : le modèle juge l’information insuffisante, redondante ou non pertinente (${output.reason}).` };
-      }
-      // Format and lengths first: they are the cheapest to fix and the model's feedback is precise.
-      let problems = [...checkFormat(output.messages.map(message => message.text), rules), ...checkDraft(output, usable)];
-      const wanted = format ?? (forcePost ? "post" : null);
-      if (wanted === "post" && output.messages.length !== 1) problems = ["Un post était imposé.", ...problems];
-      if (wanted === "thread" && (output.format !== "thread" || output.messages.length < 2)) problems = ["Un thread était imposé.", ...problems];
-      if (!problems.length) {
-        const byLabel = new Map(usable.map(claim => [claim.label, claim]));
-        const review = await askJson(inference, { model, system: SYSTEM, stage: "consistency", prompt: `Vérifie chaque message : chaque phrase doit être soutenue par les citations des affirmations qu’il utilise, sans ajout ; les déclarations doivent rester attribuées, les hypothèses et interprétations signalées.\n\n${output.messages.map((message, i) => `Message ${i + 1} :\n${message.text}\nCitations : ${message.claims.flatMap(label => byLabel.get(label)?.quotes ?? []).map(quote => `« ${quote.quote} »`).join(" ; ")}`).join("\n\n")}\n\nFormat : {"messages": [{"index": 1, "supported": true, "problems": []}]}` }, consistencySchema);
-        problems = review.messages.filter(entry => !entry.supported).map(entry => `Message ${entry.index} non soutenu par ses citations${entry.problems.length ? ` : ${entry.problems.join(" ; ")}` : "."}`);
-      }
-      drafting.attempts.push({ format: output.format, messages: output.messages.length, problems });
-      if (!problems.length) drafting.final = output;
-      persist();
+        // Problems are counted, never copied: consistency problems are model text.
+        stepOutcome({ result: { format: output.format, messages: output.messages.length, problems: problems.length, forcePost, reviewed } });
+        if (problems.length) stepOutcome({ state: "warning", reason: `Brouillon non conforme (${problems.length} problème(s)) : ${attempt + 1 < maxAttempts ? "nouvel essai avec corrections." : "aucune correction restante."}` });
+        return null;
+        // The previous attempt's problems are this one's feedback (a dependency only when it ran in this attempt of the task).
+      }, { dependsOn: ["claims", "context", ...(attempt > firstAttempt ? [`draft-${attempt}`] : [])] });
+      lastDraft = key;
+      if (declined) return declined;
     }
-    if (!drafting.final) return { outcome: "held", reason: `Rédaction non conforme après ${drafting.attempts.length} essai(s) (${rules.correctionAttempts} correction(s) autorisée(s)) : ${drafting.attempts.at(-1)!.problems.slice(0, 3).join(" ")}` };
-  }
+  } else await step("drafting", "Rédaction", () => stepOutcome({ state: "skipped", reason: "Texte déjà validé réutilisé (reprise) : le modèle n’est pas sollicité.", result: { attempts: drafting.attempts.length } }));
 
-  const final = drafting.final;
-  // A text validated before the limits were tightened is not written either.
-  const outOfLimits = checkFormat(final.messages.map(message => message.text), rules);
-  if (outOfLimits.length) return { outcome: "held", reason: `Rédaction hors des limites actuelles : ${outOfLimits.slice(0, 2).join(" ")}` };
-  // Source notes: one per article used, with the exact quotes it supports.
-  const byLabel = new Map(claims.map(claim => [claim.label, claim]));
-  const items = new Map<string, { title: string; url: string; publisher: string; published_at: string | null; fetched_at: number }>();
-  const order: string[] = [];
-  const facts = new Map<string, Set<string>>();
-  const messageSources = final.messages.map(message => {
-    const used: number[] = [];
-    for (const quote of message.claims.flatMap(label => byLabel.get(label)?.quotes ?? [])) {
-      if (!quote.itemId) continue;
-      if (!items.has(quote.itemId)) {
-        const item = db.prepare<[string], { title: string; url: string; publisher: string; published_at: string | null; fetched_at: number }>("SELECT title, url, publisher, published_at, fetched_at FROM watch_item WHERE id = ?").get(quote.itemId);
-        if (!item) continue;
-        items.set(quote.itemId, item);
-        order.push(quote.itemId);
+  const notes = await step("final-checks", "Contrôles finaux et notes de sources", () => {
+    if (!drafting.final) return held("non-compliant", `Rédaction non conforme après ${drafting.attempts.length} essai(s) (${rules.correctionAttempts} correction(s) autorisée(s)) : ${drafting.attempts.at(-1)!.problems.slice(0, 3).join(" ")}`);
+    const final = drafting.final;
+    // A text validated before the limits were tightened is not written either.
+    const outOfLimits = checkFormat(final.messages.map(message => message.text), rules);
+    if (outOfLimits.length) return held("out-of-limits", `Rédaction hors des limites actuelles : ${outOfLimits.slice(0, 2).join(" ")}`);
+    // Source notes: one per article used, with the exact quotes it supports.
+    const byLabel = new Map(claims.map(claim => [claim.label, claim]));
+    const items = new Map<string, { title: string; url: string; publisher: string; published_at: string | null; fetched_at: number }>();
+    const order: string[] = [];
+    const facts = new Map<string, Set<string>>();
+    const provenances = new Map<string, Map<string, unknown>>();
+    let missingEvidence = false;
+    const messageSources = final.messages.map(message => {
+      const used: number[] = [];
+      for (const quote of message.claims.flatMap(label => byLabel.get(label)?.quotes ?? [])) {
+        if (!quote.itemId) { missingEvidence = true; continue; }
+        if (!items.has(quote.itemId)) {
+          const item = db.prepare<[string], { title: string; url: string; publisher: string; published_at: string | null; fetched_at: number }>("SELECT title, url, publisher, published_at, fetched_at FROM watch_item WHERE id = ?").get(quote.itemId);
+          if (!item) { missingEvidence = true; continue; }
+          items.set(quote.itemId, item);
+          order.push(quote.itemId);
+        }
+        facts.set(quote.itemId, (facts.get(quote.itemId) ?? new Set()).add(quote.quote));
+        if (quote.provenance !== undefined) {
+          const records = provenances.get(quote.itemId) ?? new Map<string, unknown>();
+          records.set(JSON.stringify(quote.provenance), quote.provenance);
+          provenances.set(quote.itemId, records);
+        }
+        const index = order.indexOf(quote.itemId);
+        if (!used.includes(index)) used.push(index);
       }
-      facts.set(quote.itemId, (facts.get(quote.itemId) ?? new Set()).add(quote.quote));
-      const index = order.indexOf(quote.itemId);
-      if (!used.includes(index)) used.push(index);
-    }
-    return used;
-  });
-  if (messageSources.some(used => !used.length)) return { outcome: "held", reason: "Un message n’a plus de source disponible (actualité expirée)." };
-  const id = draftId(agentId, storyId, candidate.story_version);
-  const saved = await publications.saveWatchDraft(agent.owner, agentId, {
-    id, summary: final.summary, topicIds: [candidate.topic_id],
-    messages: final.messages.map((message, i) => ({ body: message.text, sources: messageSources[i] })),
-    sources: order.map(itemId => {
-      const item = items.get(itemId)!;
-      return {
-        url: item.url, title: item.title, publisher: item.publisher, ...(item.published_at ? { publishedAt: item.published_at.slice(0, 10) } : {}),
-        accessedAt: new Date(item.fetched_at).toISOString().slice(0, 10), facts: [...facts.get(itemId)!],
-        reservations: ["Seul le résumé publié dans le flux a été consulté.", ...(isOfficialUrl(item.url) ? ["Source officielle : primaire pour ses propres actes et déclarations, pas une confirmation indépendante du reste."] : [])],
-      };
-    }),
-    watch: {
-      story: storyId, story_version: candidate.story_version, model, llm_instance: resolved.instance.key, prompt_version: DRAFT_PROMPT_VERSION, evaluation_prompt_version: candidate.prompt_version || PROMPT_VERSION,
-      lane: candidate.lane, scores: { relevance: candidate.relevance, novelty: candidate.novelty, importance: candidate.importance },
-      related_publication: candidate.related_publication_id, attempts: drafting.attempts.length,
-      claims: final.messages.flatMap(message => message.claims).filter((label, i, all) => all.indexOf(label) === i).map(label => { const claim = byLabel.get(label)!; return { text: claim.text, kind: claim.kind, status: claim.status, attribution: claim.attribution }; }),
-    },
-  });
-  // The validated revision: automatic publication refuses a draft changed since.
-  const formatDone: DraftFormat = final.messages.length > 1 ? "thread" : "post";
-  db.prepare("UPDATE watch_candidate SET status = 'drafted', reason = ?, data = ?, updated_at = ? WHERE agent_id = ? AND story_id = ?")
-    .run(`Brouillon privé prêt pour relecture (${formatDone === "thread" ? `thread de ${final.messages.length} messages` : "post"}).`, JSON.stringify({ ...data, drafting, draft: { id, revision: saved.revision } }), now(), agentId, storyId);
-  return { outcome: "drafted", id, revision: saved.revision, format: formatDone, messages: final.messages.length };
+      return used;
+    });
+    if (missingEvidence || messageSources.some(used => !used.length)) return held("evidence-expired", "Une preuve n’a plus de source disponible (actualité expirée).");
+    stepOutcome({ result: { messages: final.messages.length, sources: order.length } });
+    return { final, byLabel, items, order, facts, provenances, messageSources };
+  }, { dependsOn: ["claims", ...(lastDraft ? [lastDraft] : [])] });
+  if ("outcome" in notes) return notes;
+  const { final, byLabel, items, order, facts, provenances, messageSources } = notes;
+  return await step("save", "Enregistrement du brouillon privé", async (): Promise<DraftWriteResult> => {
+    const id = draftId(agentId, storyId, candidate.story_version);
+    const saved = await publications.saveWatchDraft(agent.owner, agentId, {
+      id, summary: final.summary, topicIds: [candidate.topic_id],
+      messages: final.messages.map((message, i) => ({ body: message.text, sources: messageSources[i] })),
+      sources: order.map(itemId => {
+        const item = items.get(itemId)!;
+        return {
+          url: item.url, title: item.title, publisher: item.publisher, ...(item.published_at ? { publishedAt: item.published_at.slice(0, 10) } : {}),
+          accessedAt: new Date(item.fetched_at).toISOString().slice(0, 10), facts: [...facts.get(itemId)!],
+          ...(provenances.has(itemId) ? { provenance: [...provenances.get(itemId)!.values()] } : {}),
+          reservations: ["Seul le résumé publié dans le flux a été consulté.", ...(isOfficialUrl(item.url) ? ["Source officielle : primaire pour ses propres actes et déclarations, pas une confirmation indépendante du reste."] : [])],
+        };
+      }),
+      watch: {
+        story: storyId, story_version: candidate.story_version, model, llm_instance: resolved.instance.key, prompt_version: DRAFT_PROMPT_VERSION, evaluation_prompt_version: candidate.prompt_version || PROMPT_VERSION,
+        lane: candidate.lane, scores: { relevance: candidate.relevance, novelty: candidate.novelty, importance: candidate.importance },
+        related_publication: candidate.related_publication_id, attempts: drafting.attempts.length,
+        author: { id: agent.id, handle: agent.handle, owner: agent.owner },
+        claims: final.messages.flatMap(message => message.claims).filter((label, i, all) => all.indexOf(label) === i).map((label, i) => {
+          const claim = byLabel.get(label)!;
+          return {
+            n: i + 1, text: claim.text, kind: claim.kind, status: claim.status, attribution: claim.attribution,
+            messages: final.messages.flatMap((message, index) => message.claims.includes(label) ? [index + 1] : []),
+            independent: claim.independent,
+            origin: { claim: claim.id, story: storyId, story_version: candidate.story_version },
+            evidence: claim.quotes.map(quote => {
+              const item = items.get(quote.itemId!)!;
+              return { source: order.indexOf(quote.itemId!) + 1, quote: quote.quote, publisher: quote.publisher ?? item.publisher, url: quote.url ?? item.url,
+                ...(quote.lineage === undefined ? {} : { lineage: quote.lineage }), ...(quote.official === undefined ? {} : { official: quote.official }),
+                ...(quote.trust === undefined ? {} : { trust: quote.trust }), ...(quote.provenance === undefined ? {} : { provenance: quote.provenance }) };
+            }),
+          };
+        }),
+      },
+    });
+    // The validated revision: automatic publication refuses a draft changed since.
+    const formatDone: DraftFormat = final.messages.length > 1 ? "thread" : "post";
+    db.prepare("UPDATE watch_candidate SET status = 'drafted', reason = ?, data = ?, updated_at = ? WHERE agent_id = ? AND story_id = ?")
+      .run(`Brouillon privé prêt pour relecture (${formatDone === "thread" ? `thread de ${final.messages.length} messages` : "post"}).`, JSON.stringify({ ...data, drafting, draft: { id, revision: saved.revision } }), now(), agentId, storyId);
+    stepOutcome({ result: { draftId: id, format: formatDone, messages: final.messages.length, sources: order.length } });
+    return { outcome: "drafted", id, revision: saved.revision, format: formatDone, messages: final.messages.length };
+  }, { dependsOn: ["final-checks"] });
 }
 
 export function draftHandler({ db, accounts, topics, publications, llm, now = Date.now }: {
@@ -298,19 +371,34 @@ export function draftHandler({ db, accounts, topics, publications, llm, now = Da
   };
   return async job => {
     const { agentId, storyId, version } = job.payload as { agentId: string; storyId: string; version: number };
-    const agent = runningAgents(await accounts.watchAgents()).find(item => item.id === agentId);
-    if (!agent) return { status: "done", result: { outcome: "skipped", reason: "not-running" } };
-    const candidate = readCandidate(db, agentId, storyId);
-    if (!candidate || candidate.story_version !== version) return { status: "done", result: { outcome: "skipped", reason: "outdated" } };
-    if (candidate.status === "drafted") return { status: "done", result: { outcome: "already-drafted" } };
-    if (candidate.status !== "accepted" || !candidate.topic_id) return { status: "done", result: { outcome: "skipped", reason: "not-accepted" } };
-    if ((job.payload as { trigger?: string }).trigger !== "manual" && tooOld(db, agent.owner, storyId, candidate.lane, now())) {
-      const reason = `Actualité trop ancienne pour la voie ${candidate.lane === "immediate" ? "d’alerte" : "nocturne"} (plus de ${Math.round(MAX_AGE[candidate.lane as "night" | "immediate"] / HOUR)} h) : ni rédigée ni publiée.`;
-      update(agentId, storyId, { status: "held", reason });
-      return { status: "done", result: { outcome: "held", reason: "obsolete" } };
-    }
+    let agent!: WatchAgent;
+    let candidate!: CandidateRow;
+    const refuse = (reason: string, code: string, result: HandlerResult) => { stepOutcome({ state: "refused", reason, result: { code } }); return result; };
+    const exit = await step("guards", "Contrôles préalables", async (): Promise<HandlerResult | null> => {
+      const running = runningAgents(await accounts.watchAgents()).find(item => item.id === agentId);
+      if (!running) return refuse("ΞAgent arrêté ou introuvable : rédaction sans suite.", "not-running", { status: "done", result: { outcome: "skipped", reason: "not-running" } });
+      agent = running;
+      const found = readCandidate(db, agentId, storyId);
+      if (!found || found.story_version !== version) return refuse("L’information a changé depuis la demande : version périmée.", "outdated", { status: "done", result: { outcome: "skipped", reason: "outdated" } });
+      candidate = found;
+      if (candidate.status === "drafted") return refuse("Un brouillon existe déjà pour cette information.", "already-drafted", { status: "done", result: { outcome: "already-drafted" } });
+      if (candidate.status !== "accepted" || !candidate.topic_id) return refuse("Information non retenue par l’évaluation : rien à rédiger.", "not-accepted", { status: "done", result: { outcome: "skipped", reason: "not-accepted" } });
+      if ((job.payload as { trigger?: string }).trigger !== "manual" && tooOld(db, agent.owner, storyId, candidate.lane, now())) {
+        const reason = `Actualité trop ancienne pour la voie ${candidate.lane === "immediate" ? "d’alerte" : "nocturne"} (plus de ${Math.round(MAX_AGE[candidate.lane as "night" | "immediate"] / HOUR)} h) : ni rédigée ni publiée.`;
+        update(agentId, storyId, { status: "held", reason });
+        stepOutcome({ state: "refused", reason: HELD_REASONS.obsolete.label, result: { code: "obsolete", lane: candidate.lane } });
+        return { status: "done", result: { outcome: "held", reason: "obsolete" } };
+      }
+      stepOutcome({ result: { lane: candidate.lane, version } });
+      return null;
+    });
+    if (exit) return exit;
     // The agent's own resolution (agent → global → error); a problem waits visibly, never falls back.
-    const binding = bindSafely(llm, agent);
+    const binding = await step("binding", "Résolution du modèle", () => {
+      const bound = bindSafely(llm, agent);
+      if (!bound.ok) stepOutcome({ state: "waiting", reason: "Modèle local non configuré ou invalide pour ce ΞAgent : rédaction reportée.", result: { code: bound.code } });
+      return bound;
+    }, { dependsOn: ["guards"] });
     if (!binding.ok) return { status: "wait", until: new Date(now() + HOUR), reason: `Configuration du modèle (${binding.code}) : ${binding.message}` };
     const used = { model: binding.resolved.model, instance: binding.resolved.instance.name, instanceSource: binding.resolved.instanceSource };
     const describe = describeLLM(binding.resolved);
@@ -321,7 +409,7 @@ export function draftHandler({ db, accounts, topics, publications, llm, now = Da
       const written = await writeCandidateDraft({ db, accounts, topics, publications, now }, { agent, storyId, candidate, binding, drafting, data, persist });
       if (written.outcome === "held") {
         update(agentId, storyId, { status: "held", reason: written.reason });
-        return { status: "done", result: { outcome: "held", llm: used } };
+        return { status: "done", result: { outcome: "held", reason: written.code, llm: used } };
       }
       return { status: "done", result: { outcome: "drafted", id: written.id, llm: used } };
     } catch (error) {

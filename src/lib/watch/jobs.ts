@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
+import { nextJob, PRIORITY, type Candidate } from "./scheduling";
+export { AGING_MS, BAND_WIDTH, MAX_AGING, PRIORITY, STAGE_BONUS } from "./scheduling";
 
 /**
  * Durable job queue of the watch engine, in the application SQLite database (WAL).
@@ -8,15 +10,18 @@ import type Database from "better-sqlite3";
  * and an expired lease (crashed worker) makes the job claimable again.
  */
 export type JobState = "pending" | "running" | "done" | "failed";
+export const CANCELLED_REASON = "Annulé par l’utilisateur.";
 export type Job = {
   id: string; kind: string; key: string; payload: unknown; state: JobState; priority?: number;
   runAfter: number; attempts: number; maxAttempts: number;
   leaseToken: string | null; leaseUntil: number | null;
   lastError: string | null; result: unknown; createdAt: number; updatedAt: number;
+  owner?: string | null; fairKey?: string; turn?: { fairKey: string; previous: number | null; current: number };
 };
 type Row = {
   id: string; kind: string; key: string; payload: string; state: JobState; priority: number; run_after: number; attempts: number; max_attempts: number;
   lease_token: string | null; lease_until: number | null; last_error: string | null; result: string | null; created_at: number; updated_at: number;
+  fair_key: string | null; owner: string | null;
 };
 
 export function migrateWatchJobs(db: Database.Database) {
@@ -43,29 +48,49 @@ export function migrateWatchJobs(db: Database.Database) {
   if (!db.prepare<[], { name: string }>("SELECT name FROM pragma_table_info('watch_job')").all().some(column => column.name === "priority")) {
     db.exec("ALTER TABLE watch_job ADD COLUMN priority INTEGER NOT NULL DEFAULT 0");
   }
+  const columns = db.prepare<[], { name: string }>("SELECT name FROM pragma_table_info('watch_job')").all().map(column => column.name);
+  if (!columns.includes("fair_key") || !columns.includes("owner")) db.transaction(() => {
+    const addFair = !columns.includes("fair_key");
+    if (addFair) db.exec("ALTER TABLE watch_job ADD COLUMN fair_key TEXT");
+    if (!columns.includes("owner")) db.exec("ALTER TABLE watch_job ADD COLUMN owner TEXT");
+    if (addFair) {
+      const rows = db.prepare<[], { id: string; kind: string; payload: string }>("SELECT id, kind, payload FROM watch_job").all();
+      const update = db.prepare("UPDATE watch_job SET fair_key = ?, owner = ? WHERE id = ?");
+      for (const row of rows) {
+        let payload: unknown = null;
+        try { payload = JSON.parse(row.payload); } catch { /* An invalid legacy payload remains intact. */ }
+        const owner = payload && typeof payload === "object" && "owner" in payload && typeof payload.owner === "string" ? payload.owner : null;
+        update.run(fairKeyOf(row.kind, payload), owner, row.id);
+      }
+    }
+  }).immediate();
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS watch_job_claim ON watch_job (state, kind, run_after);
+    CREATE INDEX IF NOT EXISTS watch_job_fair ON watch_job (fair_key, state);
+    CREATE INDEX IF NOT EXISTS watch_job_owner ON watch_job (owner, state, updated_at);
+    CREATE TABLE IF NOT EXISTS watch_fairness (fair_key TEXT PRIMARY KEY, last_served_at INTEGER NOT NULL, served INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS watch_job_override (job_id TEXT PRIMARY KEY, owner TEXT NOT NULL, manual_rank INTEGER, priority INTEGER, held_at INTEGER, updated_by TEXT NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS watch_job_override_owner ON watch_job_override (owner, manual_rank);
+    CREATE TABLE IF NOT EXISTS watch_job_override_log (id TEXT PRIMARY KEY, job_id TEXT NOT NULL, owner TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL, at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS watch_job_override_log_owner ON watch_job_override_log (owner, at);
+  `);
 }
 
-/** Ordinary work: 0. Manual runs: 5. Major events: 10. */
-export const PRIORITY = { ordinary: 0, manual: 5, major: 10 } as const;
-/**
- * Anti-starvation: a due job gains one priority point per AGING_MS of waiting (capped), so an
- * ordinary job waiting an hour ranks with a fresh major event and then passes by age.
- */
-export const AGING_MS = 6 * 60_000;
-const MAX_AGING = 20;
-/**
- * Pipeline stage: drafting an already accepted candidate ranks just below a fresh major event, so a
- * backlog of evaluations (a bulk re-analysis) never holds back the next publication. Aging still
- * applies: evaluations waiting about an hour longer pass first, and drafts are few (one per accepted
- * candidate). No preemption: a running job keeps its lease and the concurrency limits hold.
- */
-export const STAGE_BONUS: Record<string, number> = { "draft-candidate": PRIORITY.major - 1 };
-const stageBonus = `CASE kind ${Object.entries(STAGE_BONUS).map(([kind, bonus]) => `WHEN '${kind}' THEN ${bonus}`).join(" ")} ELSE 0 END`;
+/** Stable fairness identity derived only from a job's own payload. */
+export function fairKeyOf(kind: string, payload: unknown): string {
+  const data = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
+  if (kind === "system-task" && typeof data.kind === "string" && typeof data.owner === "string") return `system:${data.kind}:${data.owner}`;
+  if (typeof data.agentId === "string") return `agent:${data.agentId}`;
+  if (typeof data.owner === "string") return `owner:${data.owner}`;
+  return "global";
+}
+
 /** At most `max` jobs of these kinds may hold a live lease at once, across every process. */
 export type ConcurrencyLimit = { kinds: readonly string[]; max: number };
 
 const toJob = (row: Row): Job => ({
   id: row.id, kind: row.kind, key: row.key, payload: JSON.parse(row.payload), state: row.state, priority: row.priority ?? 0,
+  owner: row.owner ?? null, fairKey: row.fair_key ?? "legacy",
   runAfter: row.run_after, attempts: row.attempts, maxAttempts: row.max_attempts,
   leaseToken: row.lease_token, leaseUntil: row.lease_until, lastError: row.last_error,
   result: row.result === null ? null : JSON.parse(row.result), createdAt: row.created_at, updatedAt: row.updated_at,
@@ -84,12 +109,14 @@ export function createJobQueue(db: Database.Database, now: () => number = Date.n
    * Idempotent: the key identifies the job for its whole life, even once done or failed.
    * Re-planning a pending job with a higher priority raises it (an ordinary job found to be a major event).
    */
-  function enqueue(input: { kind: string; key: string; payload: unknown; runAfter?: number; maxAttempts?: number; priority?: number }) {
+  function enqueue(input: { kind: string; key: string; payload: unknown; runAfter?: number; maxAttempts?: number; priority?: number; owner?: string }) {
     const at = now();
     const priority = input.priority ?? PRIORITY.ordinary;
-    const inserted = db.prepare(`INSERT INTO watch_job (id, kind, key, payload, state, run_after, max_attempts, created_at, updated_at, priority)
-      VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?) ON CONFLICT(key) DO NOTHING`)
-      .run(randomUUID(), input.kind, input.key, JSON.stringify(input.payload ?? null), input.runAfter ?? at, input.maxAttempts ?? 5, at, at, priority).changes === 1;
+    const data = input.payload && typeof input.payload === "object" && !Array.isArray(input.payload) ? input.payload as Record<string, unknown> : {};
+    const owner = input.owner ?? (typeof data.owner === "string" ? data.owner : null);
+    const inserted = db.prepare(`INSERT INTO watch_job (id, kind, key, payload, state, run_after, max_attempts, created_at, updated_at, priority, fair_key, owner)
+      VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO NOTHING`)
+      .run(randomUUID(), input.kind, input.key, JSON.stringify(input.payload ?? null), input.runAfter ?? at, input.maxAttempts ?? 5, at, at, priority, fairKeyOf(input.kind, input.payload), owner).changes === 1;
     if (!inserted && priority > PRIORITY.ordinary) db.prepare("UPDATE watch_job SET priority = ?, updated_at = ? WHERE key = ? AND state = 'pending' AND priority < ?").run(priority, at, input.key, priority);
     const job = get(input.key)!;
     if (job.kind !== input.kind) throw new Error("Job key already used by another kind.");
@@ -112,27 +139,50 @@ export function createJobQueue(db: Database.Database, now: () => number = Date.n
     const kinds = wanted.filter(kind => !full.has(kind));
     if (!kinds.length) return null;
     const placeholders = kinds.map(() => "?").join(", ");
-    const due = db.prepare<unknown[], Row>(`SELECT * FROM watch_job WHERE kind IN (${placeholders})
-      AND ((state = 'pending' AND run_after <= ?) OR (state = 'running' AND lease_until <= ?))
-      ORDER BY priority + ${stageBonus} + min((? - run_after) / ${AGING_MS}, ${MAX_AGING}) DESC, run_after, created_at, rowid LIMIT 1`);
+    type Due = Pick<Row, "id" | "kind" | "state" | "attempts" | "max_attempts" | "fair_key" | "owner" | "priority" | "created_at"> & { rowid: number; manual_rank: number | null; override_priority: number | null };
+    const due = db.prepare<unknown[], Due>(`SELECT j.id, j.kind, j.state, j.attempts, j.max_attempts, j.fair_key, j.owner, j.priority, j.created_at, j.rowid AS rowid, o.manual_rank, o.priority AS override_priority FROM watch_job j
+      LEFT JOIN watch_job_override o ON o.job_id = j.id AND o.owner = j.owner
+      WHERE j.kind IN (${placeholders}) AND o.held_at IS NULL
+      AND ((j.state = 'pending' AND j.run_after <= ?) OR (j.state = 'running' AND j.lease_until <= ?))`);
     for (;;) {
-      const row = due.get(...kinds, at, at, at);
-      if (!row) return null;
-      // A job whose holder kept crashing has used its attempts: stop instead of looping forever.
-      if (row.state === "running" && row.attempts >= row.max_attempts) {
-        db.prepare("UPDATE watch_job SET state = 'failed', lease_token = NULL, lease_until = NULL, last_error = ?, updated_at = ? WHERE id = ?")
-          .run("Lease expired after the last attempt.", at, row.id);
+      const rows = due.all(...kinds, at, at);
+      // Exhausted expired leases can no longer run. Finalize all of them before choosing
+      // the next slot, independently of priority or round-robin ordering.
+      const exhausted = rows.filter(row => row.state === "running" && row.attempts >= row.max_attempts);
+      if (exhausted.length) {
+        const finish = db.prepare("UPDATE watch_job SET state = 'failed', lease_token = NULL, lease_until = NULL, last_error = ?, updated_at = ? WHERE id = ?");
+        for (const row of exhausted) finish.run("Lease expired after the last attempt.", at, row.id);
         continue;
       }
+      const candidates: Candidate[] = rows.map(row => ({ id: row.id, kind: row.kind, rowid: row.rowid, fairKey: row.fair_key ?? "legacy", owner: row.owner,
+        priority: row.priority, createdAt: row.created_at,
+        override: row.manual_rank !== null || row.override_priority !== null ? { rank: row.manual_rank, priority: row.override_priority } : null }));
+      const served = new Map(db.prepare<[], { fair_key: string; last_served_at: number }>("SELECT fair_key, last_served_at FROM watch_fairness").all().map(row => [row.fair_key, row.last_served_at]));
+      const pick = nextJob(candidates, served, at);
+      if (!pick) return null;
+      const row = rows.find(item => item.id === pick.job.id)!;
       const token = randomUUID();
       db.prepare("UPDATE watch_job SET state = 'running', attempts = attempts + 1, lease_token = ?, lease_until = ?, updated_at = ? WHERE id = ?")
         .run(token, at + leaseMs, at, row.id);
-      return toJob(db.prepare<[string], Row>("SELECT * FROM watch_job WHERE id = ?").get(row.id)!);
+      // Monotonic even when several claims happen in the same millisecond.
+      const previous = served.get(pick.slot.fairKey) ?? null;
+      const latest = Math.max(0, ...served.values());
+      const current = Math.max(at, latest + 1);
+      db.prepare(`INSERT INTO watch_fairness (fair_key, last_served_at, served) VALUES (?, ?, 1)
+        ON CONFLICT(fair_key) DO UPDATE SET last_served_at = excluded.last_served_at, served = served + 1`).run(pick.slot.fairKey, current);
+      return { ...toJob(db.prepare<[string], Row>("SELECT * FROM watch_job WHERE id = ?").get(row.id)!), turn: { fairKey: pick.slot.fairKey, previous, current } };
     }
   });
   function claim(kinds: string[], leaseMs: number, limits: readonly ConcurrencyLimit[] = []): Job | null {
     if (!kinds.length) return null;
     return claimTransaction.immediate(kinds, leaseMs, limits);
+  }
+
+  /** Undo a refused admission only if no later claim has consumed this key's turn. */
+  function restoreTurn(turn: Job["turn"]) {
+    if (!turn) return false;
+    if (turn.previous === null) return db.prepare("DELETE FROM watch_fairness WHERE fair_key = ? AND last_served_at = ? AND served = 1").run(turn.fairKey, turn.current).changes === 1;
+    return db.prepare("UPDATE watch_fairness SET last_served_at = ?, served = max(0, served - 1) WHERE fair_key = ? AND last_served_at = ?").run(turn.previous, turn.fairKey, turn.current).changes === 1;
   }
 
   /** Every transition below requires the current lease: false means the lease was lost. */
@@ -174,9 +224,18 @@ export function createJobQueue(db: Database.Database, now: () => number = Date.n
   }
   /** Removes finished jobs older than the retention period; their keys may then be reused. */
   function purge(olderThanMs: number) {
-    return db.prepare("DELETE FROM watch_job WHERE state IN ('done', 'failed') AND updated_at < ?").run(now() - olderThanMs).changes;
+    const at = now();
+    return db.transaction(() => {
+      const cutoff = at - olderThanMs;
+      db.prepare("DELETE FROM watch_job_override WHERE job_id IN (SELECT id FROM watch_job WHERE state IN ('done', 'failed') AND updated_at < ?)").run(cutoff);
+      const count = db.prepare("DELETE FROM watch_job WHERE state IN ('done', 'failed') AND updated_at < ?").run(cutoff).changes;
+      const technicalCutoff = at - 30 * 86_400_000;
+      db.prepare("DELETE FROM watch_job_override_log WHERE at < ?").run(technicalCutoff);
+      db.prepare("DELETE FROM watch_fairness WHERE last_served_at < ?").run(technicalCutoff);
+      return count;
+    }).immediate();
   }
 
-  return { enqueue, get, claim, heartbeat, complete, wait, fail, cancel, counts, purge };
+  return { enqueue, get, claim, restoreTurn, heartbeat, complete, wait, fail, cancel, counts, purge };
 }
 export type JobQueue = ReturnType<typeof createJobQueue>;

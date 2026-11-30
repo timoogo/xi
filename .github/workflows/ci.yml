@@ -151,13 +151,14 @@ jobs:
           # Failing browser tests write screenshots, URLs, server output and the vault tree here.
           XI_E2E_ARTIFACTS: ${{ runner.temp }}/e2e-artifacts
         # One test file at a time: each starts its own Next.js server and Chrome, and running
-        # them side by side on a small runner pushes slow journeys past their timeouts.
+        # them side by side on a small runner pushes slow journeys past their timeouts. The
+        # *:e2e scripts pass --test-concurrency=1 before their file list: Node ignores it after.
         run: |
           "$XI_E2E_CHROME" --version
           status=0
           for suite in e2e topics:e2e accounts:e2e avatars:e2e xiagents:e2e; do
             echo "::group::pnpm test:$suite"
-            pnpm "test:$suite" --test-concurrency=1 || { status=1; echo "::error::test:$suite failed"; }
+            pnpm "test:$suite" || { status=1; echo "::error::test:$suite failed"; }
             echo "::endgroup::"
           done
           exit $status

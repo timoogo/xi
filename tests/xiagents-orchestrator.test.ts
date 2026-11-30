@@ -43,6 +43,7 @@ test("queue: major events first, manual next, aging prevents starvation", () => 
   assert.deepEqual([0, 1, 2].map(() => queue.claim(["evaluate-story"], 60_000)!.key), ["major", "manual", "ordinary"]);
   // An ordinary job waiting for 2 h outranks a fresh major event: never starved.
   queue.enqueue({ kind: "evaluate-story", key: "old", payload: null, runAfter: clock - 2 * HOUR });
+  db.prepare("UPDATE watch_job SET created_at = ? WHERE key = ?").run(clock - 2 * HOUR, "old");
   queue.enqueue({ kind: "evaluate-story", key: "fresh-major", payload: null, priority: PRIORITY.major });
   assert.equal(queue.claim(["evaluate-story"], 60_000)!.key, "old");
   // Re-planning a pending ordinary job as a major event raises it.
@@ -61,6 +62,7 @@ test("queue: a mass re-evaluation never holds back drafting; major events, aging
   const kinds = ["evaluate-story", "draft-candidate", "collect-source"];
   // A backlog of 10 re-evaluations (a bulk relaunch: ordinary priority) queued 30 min before an accepted candidate's draft.
   for (let i = 0; i < 10; i++) queue.enqueue({ kind: "evaluate-story", key: `bulk-${i}`, payload: null, runAfter: clock - 30 * 60_000 });
+  db.prepare("UPDATE watch_job SET created_at = ? WHERE key LIKE ?").run(clock - 30 * 60_000, "bulk-%");
   queue.enqueue({ kind: "draft-candidate", key: "draft", payload: null });
   // One evaluation is already running: never interrupted, and no second model job beside it.
   const running = queue.claim(["evaluate-story"], 60_000, limits)!;
@@ -75,6 +77,7 @@ test("queue: a mass re-evaluation never holds back drafting; major events, aging
   assert.equal(queue.claim(kinds, 60_000)!.key, "major");
   // Anti-starvation: evaluations waiting well over an hour longer than a draft pass first.
   queue.enqueue({ kind: "evaluate-story", key: "starving", payload: null, runAfter: clock - 2 * HOUR });
+  db.prepare("UPDATE watch_job SET created_at = ? WHERE key = ?").run(clock - 2 * HOUR, "starving");
   assert.equal(queue.claim(kinds, 60_000)!.key, "starving");
   assert.equal(queue.claim(kinds, 60_000)!.key, "draft-2");
   clock += 1;
@@ -197,6 +200,21 @@ test("retention: agent setting wins over the global one; running rows are kept",
   grant(db, { id: "g-old", agentId: short.id, owner: "alice", kind: "manual", from: now - 60 * DAY, until: now - 59 * DAY, reason: "" }, now - 60 * DAY);
   assert.equal(purgeRuns(db, [short, regular], now, 30), 4);
   assert.deepEqual(listRuns(db, "alice").map(run => run.id).sort(), ["regular-mid", "running", "short-new"]);
+  db.close();
+});
+
+test("retention caps long settings at 30 days and retains attempts of active jobs", () => {
+  const db = new Database(":memory:"), now = at("2026-03-30T00:00:00Z"), a = agent({ retentionDays: 90 });
+  const queue = createJobQueue(db, () => now);
+  const active = queue.enqueue({ kind: "evaluate-story", key: "active", payload: {}, owner: "alice" }).job;
+  startRun(db, { id: "old-active", jobId: active.id, agentId: a.id, owner: "alice", kind: "evaluate-story", trigger: "calendar" }, now - 40 * DAY);
+  finishRun(db, "old-active", "waiting", now - 40 * DAY);
+  startRun(db, { id: "old-finished", agentId: a.id, owner: "alice", kind: "evaluate-story", trigger: "calendar" }, now - 40 * DAY);
+  finishRun(db, "old-finished", "done", now - 40 * DAY);
+  startRun(db, { id: "recently-finished", agentId: a.id, owner: "alice", kind: "evaluate-story", trigger: "calendar" }, now - 40 * DAY);
+  finishRun(db, "recently-finished", "done", now - DAY);
+  assert.equal(purgeRuns(db, [a], now, 90), 1);
+  assert.deepEqual(listRuns(db, "alice").map(run => run.id).sort(), ["old-active", "recently-finished"]);
   db.close();
 });
 

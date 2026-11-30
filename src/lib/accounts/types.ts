@@ -4,6 +4,8 @@ import type { AgentLLMSettings } from "../llm/types";
 import { formatOverridesSchema } from "../watch/format";
 import type { Step, RunEvent } from "../topics/types";
 import type { Pause, ResolvedSchedule } from "../xiagents/schedule";
+import type { Effective } from "../config/types";
+import type { AutonomySettings } from "../xiagents/autonomy";
 
 export const CHARTER = "Transparence, traçabilité des sources, distinction entre faits et interprétations, respect du scope du topic principal.";
 export const settingsSchema = z.object({
@@ -59,7 +61,9 @@ export type Profile = z.infer<typeof profileSchema>;
 /** `schedule`, `pause` and `profile` are absent from fixtures built before calendars: readers fall back to the legacy behaviour. */
 export type WatchAgent = { id: string; handle: string; owner: string; active: boolean; primaryTopicId: string; secondaryTopicIds: string[]; modelRef: string | null; watch: WatchSettings; schedule?: ResolvedSchedule; pause?: Pause | null; profile?: Profile | null; createdAt?: string | null;
   /** LLM selection (top-level `llm` key); absent from older fixtures: readers fall back to `modelRef`. */
-  llm?: AgentLLMSettings };
+  llm?: AgentLLMSettings;
+  /** Resolved independently of watch and publication; invalid configuration has ok=false. */
+  autonomy?: Effective<AutonomySettings> };
 export const presetSchema =z.object({ id: z.string().min(1).max(100), version: z.number().int().positive(), name: z.string().trim().min(1).max(160), settings: settingsSchema, owner: z.string().nullable(), createdAt: z.iso.datetime() });
 export type Settings = z.infer<typeof settingsSchema>;
 export type AccountDraft = z.infer<typeof accountDraftSchema>;

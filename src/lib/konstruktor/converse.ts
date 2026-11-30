@@ -7,6 +7,7 @@ import { draftSchema, TopicError, type Draft, type Topic } from "../topics/types
 import type { SystemTask } from "../system-agents/tasks";
 import { askJson, InferenceConfigError, InferenceOutputError } from "../watch/inference";
 import { describeLLM, type LLMBinding } from "../watch/llm-binding";
+import { step, stepOutcome } from "../watch/steps";
 import { isValidTimeZone, mergeRanges, parseTime, type Calendar, type TimeRange } from "../xiagents/calendar";
 import { limitsSchema, newTopicKey, parentTagProblem, type DraftPatch, type SourceRow, type TopicPick } from "../xiagents/draft";
 import { toTag } from "../xiagents/proposal";
@@ -250,24 +251,31 @@ const converse: SystemTask<z.infer<typeof converseInput>> = {
   internal: true,
   async run({ owner, input, llm, services, now }) {
     const conversations = createConversationStore(services.db, now);
-    const session = conversations.session(owner, input.sessionId);
-    // A retried attempt after a crash never answers twice.
-    const done = conversations.replyTo(input.messageId);
-    if (done) return { messageId: done.id };
-    const history = conversations.messages(session.id);
-    const index = history.findIndex(message => message.id === input.messageId && message.role === "user");
-    if (index < 0) throw new TopicError("Message introuvable.", 404);
-    const context = await loadContext(services, owner, session.target);
-    let asked: Awaited<ReturnType<typeof askKonstruktor>>;
-    try {
-      asked = await askKonstruktor(llm(), context, session.target, history.slice(0, index), history[index].text);
-    } catch (error) {
-      // Already retried once by askJson: shown to the user, who can rephrase; not retried in a loop.
-      if (error instanceof InferenceOutputError) throw new TopicError(`${error.message} Reformulez ou réessayez.`, 422);
-      throw error;
-    }
+    const loaded = await step("context", "Lecture de la conversation", async () => {
+      const session = conversations.session(owner, input.sessionId);
+      // A retried attempt after a crash never answers twice.
+      const done = conversations.replyTo(input.messageId);
+      if (done) { stepOutcome({ state: "skipped", reason: "Réponse déjà enregistrée par une tentative précédente : réutilisée." }); return { replied: done.id }; }
+      const history = conversations.messages(session.id);
+      const index = history.findIndex(message => message.id === input.messageId && message.role === "user");
+      if (index < 0) throw new TopicError("Message introuvable.", 404);
+      const context = await loadContext(services, owner, session.target);
+      stepOutcome({ result: { messages: index } });
+      return { replied: null, session, history, index, context };
+    });
+    if (loaded.replied !== null) return { messageId: loaded.replied };
+    const { session, history, index, context } = loaded;
+    const asked = await step("answer", "Réponse du modèle local", async () => {
+      try {
+        return await askKonstruktor(llm(), context, session.target, history.slice(0, index), history[index].text);
+      } catch (error) {
+        // Already retried once by askJson: shown to the user, who can rephrase; not retried in a loop.
+        if (error instanceof InferenceOutputError) throw new TopicError(`${error.message} Reformulez ou réessayez.`, 422);
+        throw error;
+      }
+    }, { dependsOn: ["context"], outcome: asked => ({ result: { proposals: asked.proposal ? 1 : 0, questions: asked.answer.questions.length } }) });
     const { answer, model, proposal } = asked;
-    const reply = conversations.reply(session.id, input.messageId, answer.reply, { questions: answer.questions, unsupported: answer.unsupported, proposals: proposal ? [proposal] : [], model });
+    const reply = await step("reply", "Enregistrement de la réponse", () => conversations.reply(session.id, input.messageId, answer.reply, { questions: answer.questions, unsupported: answer.unsupported, proposals: proposal ? [proposal] : [], model }), { dependsOn: ["answer"] });
     return { messageId: reply.id, proposals: proposal ? 1 : 0, promptVersion: CONVERSE_PROMPT_VERSION };
   },
 };

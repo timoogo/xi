@@ -236,7 +236,7 @@ export function createTopicRelationStore({ vault, db, topics, readable = async (
         insert.run(r.id, r.type, r.source, r.target, r.status, r.origin, r.confidence);
         for (const id of relationBasis(r).all) basis.run(r.id, id);
       }
-    })();
+    }).immediate();
   }
   async function exclusions(user: string): Promise<Exclusion[]> {
     try {

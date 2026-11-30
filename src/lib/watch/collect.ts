@@ -8,6 +8,7 @@ import { nightWindow } from "./schedule";
 import { estimateReliability, isCollectable, type Source, type SourceStore } from "./sources";
 import { migrateWatchItems, recordEntries } from "./stories";
 import { trustResolver } from "./trust";
+import { step, stepOutcome } from "./steps";
 import type { Handler } from "./worker";
 
 const DAY = 86_400_000;
@@ -49,7 +50,7 @@ export const runningAgents = (agents: WatchAgent[]) => agents.filter(agent => ag
 const agentTopics = (agent: WatchAgent) => [agent.primaryTopicId, ...agent.secondaryTopicIds];
 
 /** Collection jobs for due pending or approved sources used by at least one running agent of their owner. */
-export function planCollection(db: Database.Database, queue: JobQueue, sources: Source[], agents: WatchAgent[], now: number) {
+export function planCollection(db: Database.Database, queue: JobQueue, sources: Source[], agents: WatchAgent[], now: number, priority = 0) {
   migrateWatchCollection(db);
   const topicsByOwner = new Map<string, Set<string>>();
   for (const agent of runningAgents(agents)) {
@@ -62,7 +63,10 @@ export function planCollection(db: Database.Database, queue: JobQueue, sources: 
     if (!isCollectable(source) || !source.topicIds.some(topic => topicsByOwner.get(source.owner)?.has(topic))) continue;
     const due = sourceState(db, source.id)?.next_fetch_at ?? 0;
     if (due > now) continue;
-    if (queue.enqueue({ kind: "collect-source", key: `collect-source:${source.id}:${due}`, payload: { sourceId: source.id, owner: source.owner }, runAfter: now, maxAttempts: 3 }).created) planned++;
+    // A manual request and a scheduled cycle can refer to the same source. A single
+    // pending/running request is shared; do not fetch again before the source is due.
+    if (db.prepare("SELECT 1 FROM watch_job WHERE kind = 'collect-source' AND state IN ('pending','running') AND json_extract(payload, '$.sourceId') = ?").get(source.id)) continue;
+    if (queue.enqueue({ kind: "collect-source", key: `collect-source:${source.id}:${due}`, owner: source.owner, payload: { sourceId: source.id, owner: source.owner }, runAfter: now, maxAttempts: 3, priority }).created) planned++;
   }
   return planned;
 }
@@ -72,7 +76,7 @@ export function planDiscovery(queue: JobQueue, agents: WatchAgent[], now: number
   let planned = 0;
   const day = nightWindow(new Date(now)).date;
   for (const agent of runningAgents(agents)) {
-    if (queue.enqueue({ kind: "discover-sources", key: `discover-sources:${agent.id}:${day}`, payload: { agentId: agent.id }, runAfter: now, maxAttempts: 2 }).created) planned++;
+    if (queue.enqueue({ kind: "discover-sources", key: `discover-sources:${agent.id}:${day}`, owner: agent.owner, payload: { agentId: agent.id }, runAfter: now, maxAttempts: 2 }).created) planned++;
   }
   return planned;
 }
@@ -90,7 +94,11 @@ export function collectHandler({ db, sources, fetch, now = Date.now }: { db: Dat
   migrateWatchCollection(db);
   return async job => {
     const { sourceId, owner } = job.payload as { sourceId: string; owner: string };
-    const source = await sources.get(owner, sourceId).catch(() => null);
+    const source = await step("source", "Chargement de la source", async () => {
+      const found = await sources.get(owner, sourceId).catch(() => null);
+      if (!found || !isCollectable(found)) stepOutcome({ state: "refused", reason: "Source non collectable (introuvable, refusée ou supprimée).", result: { collectable: false } });
+      return found;
+    });
     if (!source || !isCollectable(source)) return { status: "done", result: { outcome: "skipped", reason: "not-collectable" } };
     const state = sourceState(db, source.id);
     const started = now();
@@ -100,16 +108,49 @@ export function collectHandler({ db, sources, fetch, now = Date.now }: { db: Dat
     let error: string | null = null;
     let next: number | undefined;
     let validators = { etag: state?.etag ?? null, lastModified: state?.last_modified ?? null };
+    const consumed: string[] = ["fetch"];
     try {
-      const response = await fetch(source.url, {
-        headers: { Accept: source.kind === "json" ? "application/json" : "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8", ...(validators.etag ? { "If-None-Match": validators.etag } : {}), ...(validators.lastModified ? { "If-Modified-Since": validators.lastModified } : {}) },
+      // Fetch errors are handled below (outside the step): the step only says what happened.
+      const fetched = await step("fetch", "Requête HTTP conditionnelle", async () => {
+        try {
+          return { response: await fetch(source.url, {
+            headers: { Accept: source.kind === "json" ? "application/json" : "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8", ...(validators.etag ? { "If-None-Match": validators.etag } : {}), ...(validators.lastModified ? { "If-Modified-Since": validators.lastModified } : {}) },
+          }) };
+        } catch (caught) {
+          if (!(caught instanceof FetchError)) throw caught;
+          stepOutcome(caught.code === "throttled" ? { state: "waiting", reason: "Fournisseur à ménager : collecte différée.", result: { code: caught.code } }
+            : caught.code === "robots" ? { state: "warning", reason: "Collecte refusée par le fichier robots.txt de la source.", result: { code: caught.code } }
+              : { state: "warning", reason: `Erreur réseau pendant la collecte (${caught.code}).`, result: { code: caught.code, httpStatus: caught.status } });
+          return { error: caught };
+        }
+      }, {
+        dependsOn: ["source"],
+        outcome: value => {
+          if (!value.response) return null;
+          const status = value.response.status;
+          const failed = status !== 304 && (status < 200 || status >= 300);
+          return { state: failed ? "warning" : undefined, reason: failed ? `Réponse HTTP en erreur (statut ${status}).` : undefined, result: { httpStatus: status, notModified: status === 304 } };
+        },
       });
+      if (!fetched.response) throw fetched.error;
+      const response = fetched.response;
       httpStatus = response.status;
       if (response.status === 304) outcome = "not-modified";
       else if (response.status >= 200 && response.status < 300) {
-        const text = decodeBody(response.body, response.headers["content-type"]);
-        const parsed = source.kind === "json" ? parseJsonApi(text, source.api!, source.url) : parseFeed(text, source.url);
-        recorded = recordEntries(db, { owner, source: { id: source.id, publisher: source.publisher, ownerGroup: source.ownerGroup, topicIds: source.topicIds }, entries: parsed.entries, now: now() });
+        consumed.push("parse");
+        const parsed = await step("parse", "Analyse du flux et enregistrement", () => {
+          try {
+            const text = decodeBody(response.body, response.headers["content-type"]);
+            const feed = source.kind === "json" ? parseJsonApi(text, source.api!, source.url) : parseFeed(text, source.url);
+            return { recorded: recordEntries(db, { owner, source: { id: source.id, publisher: source.publisher, ownerGroup: source.ownerGroup, topicIds: source.topicIds }, entries: feed.entries, now: now() }) };
+          } catch (caught) {
+            if (!(caught instanceof FeedError)) throw caught;
+            stepOutcome({ state: "warning", reason: "Flux illisible : aucun article enregistré.", result: { readable: false } });
+            return { error: caught };
+          }
+        }, { dependsOn: ["fetch"], outcome: value => value.recorded ? { result: { new: value.recorded.new, seen: value.recorded.seen } } : null });
+        if (!parsed.recorded) throw parsed.error;
+        recorded = parsed.recorded;
         validators = { etag: response.headers.etag || null, lastModified: response.headers["last-modified"] || null };
         outcome = "ok";
       } else { outcome = "error"; error = `HTTP ${response.status}`; }
@@ -121,19 +162,23 @@ export function collectHandler({ db, sources, fetch, now = Date.now }: { db: Dat
       error = describe(caught);
       if (caught instanceof FetchError && caught.retryAt) next = caught.retryAt;
     }
-    const errors = outcome === "error" ? (state?.consecutive_errors ?? 0) + 1 : 0;
-    const poll = source.pollMinutes * 60_000;
-    next ??= outcome === "robots" ? now() + DAY : outcome === "error" ? now() + Math.min(poll * 2 ** errors, DAY) : now() + poll;
-    const duration = now() - started;
-    db.transaction(() => {
-      db.prepare(`INSERT INTO watch_source_state VALUES (@source_id, @etag, @last_modified, @next_fetch_at, @last_fetch_at, @last_outcome, @last_error, @consecutive_errors)
-        ON CONFLICT(source_id) DO UPDATE SET etag = excluded.etag, last_modified = excluded.last_modified, next_fetch_at = excluded.next_fetch_at,
-        last_fetch_at = excluded.last_fetch_at, last_outcome = excluded.last_outcome, last_error = excluded.last_error, consecutive_errors = excluded.consecutive_errors`)
-        .run({ source_id: source.id, etag: validators.etag, last_modified: validators.lastModified, next_fetch_at: next, last_fetch_at: started, last_outcome: outcome, last_error: error, consecutive_errors: errors });
-      db.prepare("INSERT INTO watch_fetch_log (source_id, at, outcome, http_status, items_new, items_seen, duration_ms, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-        .run(source.id, started, outcome, httpStatus, recorded.new, recorded.seen, duration, error);
-      db.prepare(`DELETE FROM watch_fetch_log WHERE source_id = ? AND id NOT IN (SELECT id FROM watch_fetch_log WHERE source_id = ? ORDER BY id DESC LIMIT ${LOG_PER_SOURCE})`).run(source.id, source.id);
-    })();
+    const duration = await step("state", "Mise à jour de l’état de la source", () => {
+      const errors = outcome === "error" ? (state?.consecutive_errors ?? 0) + 1 : 0;
+      const poll = source.pollMinutes * 60_000;
+      next ??= outcome === "robots" ? now() + DAY : outcome === "error" ? now() + Math.min(poll * 2 ** errors, DAY) : now() + poll;
+      const duration = now() - started;
+      db.transaction(() => {
+        db.prepare(`INSERT INTO watch_source_state VALUES (@source_id, @etag, @last_modified, @next_fetch_at, @last_fetch_at, @last_outcome, @last_error, @consecutive_errors)
+          ON CONFLICT(source_id) DO UPDATE SET etag = excluded.etag, last_modified = excluded.last_modified, next_fetch_at = excluded.next_fetch_at,
+          last_fetch_at = excluded.last_fetch_at, last_outcome = excluded.last_outcome, last_error = excluded.last_error, consecutive_errors = excluded.consecutive_errors`)
+          .run({ source_id: source.id, etag: validators.etag, last_modified: validators.lastModified, next_fetch_at: next, last_fetch_at: started, last_outcome: outcome, last_error: error, consecutive_errors: errors });
+        db.prepare("INSERT INTO watch_fetch_log (source_id, at, outcome, http_status, items_new, items_seen, duration_ms, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+          .run(source.id, started, outcome, httpStatus, recorded.new, recorded.seen, duration, error);
+        db.prepare(`DELETE FROM watch_fetch_log WHERE source_id = ? AND id NOT IN (SELECT id FROM watch_fetch_log WHERE source_id = ? ORDER BY id DESC LIMIT ${LOG_PER_SOURCE})`).run(source.id, source.id);
+      }).immediate();
+      stepOutcome({ result: { outcome, nextFetchMinutes: Math.max(0, Math.round((next - started - duration) / 60_000)), consecutiveErrors: errors } });
+      return duration;
+    }, { dependsOn: consumed });
     return { status: "done", result: { outcome, new: recorded.new, seen: recorded.seen, durationMs: duration } };
   };
 }
@@ -198,42 +243,71 @@ export function discoverHandler({ db, sources, agents, fetch, now = Date.now }: 
   migrateWatchCollection(db);
   return async job => {
     const { agentId } = job.payload as { agentId: string };
-    const agent = runningAgents(await agents()).find(item => item.id === agentId);
+    const agent = await step("agent", "Vérification du ΞAgent", async () => runningAgents(await agents()).find(item => item.id === agentId),
+      { outcome: found => found ? null : { state: "refused", reason: "ΞAgent inactif, en pause ou introuvable : pas de découverte.", result: { running: false } } });
     if (!agent) return { status: "done", result: { outcome: "skipped", reason: "not-running" } };
     const topics = new Set(agentTopics(agent));
-    const { sources: catalog } = await sources.list(agent.owner, { includeDeleted: true });
-    if (catalog.filter(source => source.status === "proposed").length >= MAX_PENDING) return { status: "done", result: { outcome: "skipped", reason: "too-many-pending" } };
+    const { catalog, pending } = await step("catalog", "Catalogue et collectes en cours", async () => {
+      const { sources: catalog } = await sources.list(agent.owner, { includeDeleted: true });
+      // Fair scheduling can serve discovery between source fetches. Wait for the
+      // agent's currently queued sources so discovery sees the complete fresh set.
+      // A bounded wait prevents a failed or indefinitely delayed source blocking it forever.
+      const pending = catalog.some(source => source.topicIds.some(topic => topics.has(topic)) && !!db.prepare("SELECT 1 FROM watch_job WHERE kind='collect-source' AND state IN ('pending','running') AND json_extract(payload,'$.sourceId')=?").get(source.id));
+      const waits = pending && now() - job.createdAt < 30 * 60_000;
+      stepOutcome({ state: waits ? "waiting" : undefined, reason: waits ? "Découverte en attente des collectes de sources en cours." : undefined, result: { sources: catalog.length, pendingCollections: pending } });
+      return { catalog, pending: waits };
+    }, { dependsOn: ["agent"] });
+    if (pending) return { status: "wait", until: new Date(now() + 60_000), reason: "Découverte en attente des collectes de sources." };
+    const capped = await step("cap", "Plafond de propositions en attente", () => {
+      const proposedCount = catalog.filter(source => source.status === "proposed").length;
+      const full = proposedCount >= MAX_PENDING;
+      stepOutcome({ state: full ? "refused" : undefined, reason: full ? `Déjà ${MAX_PENDING} propositions en attente : pas de nouvelle proposition.` : undefined, result: { proposed: proposedCount, max: MAX_PENDING } });
+      return full;
+    }, { dependsOn: ["catalog"] });
+    if (capped) return { status: "done", result: { outcome: "skipped", reason: "too-many-pending" } };
     const known = new Set(catalog.flatMap(source => [host(source.url), source.site && host(source.site)]).filter((value): value is string => !!value));
-    const trust = await trustResolver(db, sources, agent.owner);
-    const approved = catalog.filter(source => source.topicIds.some(topic => topics.has(topic) && trust.source(source.id, agent.id, topic) === "approved"));
+    const approved = await step("approved", "Sources approuvées du ΞAgent", async () => {
+      const trust = await trustResolver(db, sources, agent.owner);
+      return catalog.filter(source => source.topicIds.some(topic => topics.has(topic) && trust.source(source.id, agent.id, topic) === "approved"));
+    }, { dependsOn: ["catalog"], outcome: list => ({ state: list.length ? undefined : "refused", reason: list.length ? undefined : "Aucune source approuvée sur les sujets du ΞAgent : pas de découverte.", result: { approved: list.length } }) });
     if (!approved.length) return { status: "done", result: { outcome: "skipped", reason: "no-approved-source" } };
-    // An item cites for its original source only: a feed that merely relays it is not a second citation.
-    const rows = db.prepare<unknown[], { links: string; source_id: string; url: string }>(`SELECT links, source_id, url FROM watch_item
-      WHERE owner = ? AND fetched_at >= ? AND source_id IN (${approved.map(() => "?").join(", ")})`).all(agent.owner, now() - 7 * DAY, ...approved.map(source => source.id));
-    for (const row of rows) { const own = host(row.url); if (own) known.add(own); }
-    const citing = new Map<string, Set<string>>();
-    for (const row of rows) for (const link of JSON.parse(row.links) as string[]) {
-      const domain = host(link);
-      if (!domain || known.has(domain)) continue;
-      citing.set(domain, (citing.get(domain) ?? new Set()).add(row.source_id));
-    }
-    const candidates = [...citing].filter(([, by]) => by.size >= 2).sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0])).slice(0, PER_DAY);
+    const candidates = await step("scan", "Analyse des domaines cités", () => {
+      // An item cites for its original source only: a feed that merely relays it is not a second citation.
+      const rows = db.prepare<unknown[], { links: string; source_id: string; url: string }>(`SELECT links, source_id, url FROM watch_item
+        WHERE owner = ? AND fetched_at >= ? AND source_id IN (${approved.map(() => "?").join(", ")})`).all(agent.owner, now() - 7 * DAY, ...approved.map(source => source.id));
+      for (const row of rows) { const own = host(row.url); if (own) known.add(own); }
+      const citing = new Map<string, Set<string>>();
+      for (const row of rows) for (const link of JSON.parse(row.links) as string[]) {
+        const domain = host(link);
+        if (!domain || known.has(domain)) continue;
+        citing.set(domain, (citing.get(domain) ?? new Set()).add(row.source_id));
+      }
+      const candidates = [...citing].filter(([, by]) => by.size >= 2).sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0])).slice(0, PER_DAY);
+      stepOutcome({ result: { items: rows.length, domains: citing.size, candidates: candidates.length } });
+      return candidates;
+    }, { dependsOn: ["catalog", "approved"] });
     const citingTopics = (ids: Set<string>) => [...new Set(approved.filter(source => ids.has(source.id)).flatMap(source => source.topicIds).filter(topic => topics.has(topic)))];
     let proposed = 0;
     const skipped: string[] = [];
-    for (const [domain, by] of candidates) {
-      let done = false;
-      for (const scheme of ["https", "http"]) {
-        try {
-          const { created } = await proposeFromUrl({ fetch, sources, owner: agent.owner, url: `${scheme}://${domain}/`, topicIds: citingTopics(by), by: `agent:${agent.id}`, citedBy: by.size, note: `Domaine cité par ${by.size} sources approuvées cette semaine.` });
-          if (created) proposed++;
-          done = true;
-          break;
-        } catch (error) {
-          if (!(error instanceof TopicError || error instanceof FetchError)) throw error;
+    for (const [index, [domain, by]] of candidates.entries()) {
+      // Domain names stay out of the step: index and outcome code only.
+      await step(`propose-${index + 1}`, `Proposition du domaine n° ${index + 1}`, async () => {
+        let done = false;
+        let created = false;
+        for (const scheme of ["https", "http"]) {
+          try {
+            ({ created } = await proposeFromUrl({ fetch, sources, owner: agent.owner, url: `${scheme}://${domain}/`, topicIds: citingTopics(by), by: `agent:${agent.id}`, citedBy: by.size, note: `Domaine cité par ${by.size} sources approuvées cette semaine.` }));
+            if (created) proposed++;
+            done = true;
+            break;
+          } catch (error) {
+            if (!(error instanceof TopicError || error instanceof FetchError)) throw error;
+          }
         }
-      }
-      if (!done) skipped.push(domain);
+        if (!done) skipped.push(domain);
+        stepOutcome(done ? { result: { proposed: created, outcome: created ? "created" : "already-known", citedBy: by.size } }
+          : { state: "refused", reason: "Domaine inaccessible ou sans flux exploitable : non proposé.", result: { proposed: false, outcome: "unusable", citedBy: by.size } });
+      }, { dependsOn: ["scan"] });
     }
     return { status: "done", result: { outcome: "ok", examined: candidates.length, proposed, skipped: skipped.length } };
   };

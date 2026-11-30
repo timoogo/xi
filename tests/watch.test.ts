@@ -38,6 +38,8 @@ async function fixture(t: test.TestContext) {
   const proposed = await accounts.propose("alice", run.topicId);
   const ready = await accounts.resume("alice", proposed.id);
   await accounts.confirm("alice", ready.id, ready.draft, true);
+  const { autonomyDomain } = await import("../src/lib/xiagents/autonomy");
+  await accounts.patchAgentConfig("alice", ready.accountId, autonomyDomain, { revision: null, set: { level: "autonomous" } });
   return { root, dbPath, db, vault, accounts, publications, sources: createSourceStore({ vault, topics }), topicId: run.topicId, agentId: ready.accountId };
 }
 
@@ -265,7 +267,7 @@ test("tick: plans windows, runs due jobs with the gate, pause and missed windows
   const now = () => clock;
   let autoPublish = false;
   const run = () => tick({ db, accounts, now, handlers: windowHandlers({ db, accounts, sources, publications, settings: { autoPublish, allowPublic: false }, now: () => clock.getTime() }) });
-  const noJobs = { done: 0, waiting: 0, retried: 0, failed: 0, lost: 0, interrupted: 0, deferred: 0, resumed: 0, caughtUp: 0, purged: 0, purgedItems: 0, purgedRuns: 0 };
+  const noJobs = { done: 0, waiting: 0, retried: 0, failed: 0, lost: 0, interrupted: 0, deferred: 0, resumed: 0, caughtUp: 0, purged: 0, purgedEnrichment: 0, purgedItems: 0, purgedRuns: 0 };
   assert.deepEqual(await run(), { planned: 0, ...noJobs, queue: {} }, "disabled by default");
   const saved = await accounts.setWatchPolicy("alice", agentId, { revision: null, policy: enabled });
   assert.deepEqual(await run(), { planned: 1, ...noJobs, queue: { pending: 1 } });

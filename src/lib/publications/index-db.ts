@@ -15,7 +15,7 @@ export function dropIndexTables(db: Database.Database) {
   db.transaction(() => {
     for (const table of INDEX_TABLES) db.exec(`DROP TABLE IF EXISTS ${table}`);
     db.exec("DELETE FROM xi_index_meta WHERE key = 'schema_version'");
-  })();
+  }).immediate();
   bumpIndexGeneration(db);
 }
 
@@ -27,7 +27,7 @@ function checkSchemaVersion(db: Database.Database) {
     for (const table of INDEX_TABLES) db.exec(`DROP TABLE IF EXISTS ${table}`);
     db.prepare("INSERT INTO xi_index_meta (key, value) VALUES ('schema_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
       .run(INDEX_SCHEMA_VERSION);
-  })();
+  }).immediate();
   bumpIndexGeneration(db);
 }
 
@@ -214,15 +214,15 @@ export function createIndex(db: Database.Database) {
     LIMIT @limit`);
   const trash = db.prepare<[string], IndexRow>("SELECT * FROM publication WHERE author_id = ? AND trashed_at IS NOT NULL ORDER BY trashed_at DESC");
   return {
-    upsert: (row: IndexRow, messages: MessageRow[], search: SearchRow = { text: "", topics: [] }) => write(row, messages, search),
+    upsert: (row: IndexRow, messages: MessageRow[], search: SearchRow = { text: "", topics: [] }) => write.immediate(row, messages, search),
     get: (id: string) => byId.get(id),
     byAuthor: (authorId: string) => byAuthor.all(authorId),
     all: () => allRows.all(),
-    remove: (id: string) => drop(id),
+    remove: (id: string) => drop.immediate(id),
     messages: (id: string) => messagesOf.all(id),
     page: (query: PageQuery) => page.all(query),
     trash: (authorId: string) => trash.all(authorId),
-    setInferred: (id: string, topics: { topic_id: string; score: number }[]) => setInferred(id, topics),
+    setInferred: (id: string, topics: { topic_id: string; score: number }[]) => setInferred.immediate(id, topics),
   };
 }
 

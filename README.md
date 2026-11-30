@@ -101,7 +101,7 @@ Les tests vérifient aussi le rendu du compte courant, les états vides et l’i
 | Quality (lint, types) | `pnpm lint`, `pnpm exec tsc --noEmit` |
 | Tests (core / graph / agents) | `test:publications accounts avatars llm topics`, `test:graph`, `test:xiagents watch` en parallèle ; chaque suite s’exécute même si une précédente échoue, le job échoue si l’une échoue |
 | Build and server tests | `pnpm build`, puis `test:auth` (dont l’arrêt de `next start` avec des flux SSE en cours de connexion et des connexions ouvertes sans requête) et `test:xiagents:pages` sur ce build |
-| Browser E2E | Chrome stable installé par `browser-actions/setup-chrome`, `XI_E2E_CHROME` pointant sur son binaire, build, puis `test:e2e`, `test:topics:e2e`, `test:accounts:e2e`, `test:avatars:e2e`, `test:xiagents:e2e`, un fichier à la fois (`--test-concurrency=1`) |
+| Browser E2E | Chrome stable installé par `browser-actions/setup-chrome`, `XI_E2E_CHROME` pointant sur son binaire, build, puis `test:e2e`, `test:topics:e2e`, `test:accounts:e2e`, `test:avatars:e2e`, `test:xiagents:e2e`, un fichier à la fois (`--test-concurrency=1`, placé dans chaque script `*:e2e` avant la liste des fichiers : après elle, Node l’ignore et lance les fichiers en parallèle) |
 
 Isolation et sécurité :
 

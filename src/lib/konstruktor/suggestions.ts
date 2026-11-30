@@ -13,6 +13,7 @@ import { InferenceUnavailableError } from "../watch/inference";
 import { migrateWatchJobs, type JobQueue } from "../watch/jobs";
 import { agentLLMSettings } from "../watch/llm-binding";
 import { jobAgent, SYSTEM_TASK_KIND } from "../watch/orchestrator";
+import { step, stepOutcome } from "../watch/steps";
 import type { SourceStore } from "../watch/sources";
 import { INHERIT_LLM_DRAFT } from "../llm/types";
 import { defaultSchedule, scheduleSchema } from "../xiagents/schedule";
@@ -246,7 +247,7 @@ export function createSuggestionStore(db: Database.Database, now: () => number =
     const rows = db.prepare<[string], { id: string; fingerprint: string }>("SELECT id, fingerprint FROM konstruktor_suggestion WHERE owner = ? AND obsolete_at IS NULL").all(owner);
     const gone = rows.filter(row => !current.includes(row.fingerprint));
     const mark = db.prepare("UPDATE konstruktor_suggestion SET obsolete_at = ?, updated_at = ? WHERE id = ?");
-    db.transaction(() => { for (const row of gone) mark.run(now(), now(), row.id); })();
+    db.transaction(() => { for (const row of gone) mark.run(now(), now(), row.id); }).immediate();
     return gone.length;
   }
   const list = (owner: string) => db.prepare<[string], SuggestionRow>("SELECT * FROM konstruktor_suggestion WHERE owner = ? ORDER BY created_at DESC, rowid DESC LIMIT 200").all(owner).map(toSuggestion);
@@ -282,26 +283,32 @@ export const REVIEW_TASK: SystemTask<z.infer<typeof reviewInput>> = {
   input: reviewInput,
   internal: true,
   async run({ owner, llm, services, now }) {
-    const found = await findings(services, owner, now());
+    const found = await step("findings", "Examen de la configuration", () => findings(services, owner, now()), { outcome: found => ({ result: { findings: found.length } }) });
     const suggestions = createSuggestionStore(services.db, now);
     const conversations = createConversationStore(services.db, now);
     let created = 0;
-    for (const finding of found) if (suggestions.record(owner, finding, conversations).created) created++;
-    const obsolete = suggestions.markObsolete(owner, found.map(finding => finding.fingerprint));
+    const obsolete = await step("record", "Enregistrement des suggestions", () => {
+      for (const finding of found) if (suggestions.record(owner, finding, conversations).created) created++;
+      return suggestions.markObsolete(owner, found.map(finding => finding.fingerprint));
+    }, { dependsOn: ["findings"], outcome: obsolete => ({ result: { created, obsolete } }) });
     let completed = 0;
-    for (const pending of suggestions.awaiting(owner)) {
-      const session = conversations.session(owner, pending.session_id);
-      try {
-        const context = await loadContext(services, owner, session.target);
-        const { answer, model, proposal } = await askKonstruktor(llm(), context, session.target, [], pending.ask!);
-        conversations.suggest(session.id, "proposal", answer.reply, { questions: answer.questions, unsupported: answer.unsupported, proposals: proposal ? [proposal] : [], model });
-      } catch (error) {
-        // Unavailable: the job waits and retries (already recorded findings stay). Anything else
-        // (no model configured, invalid answer, target gone): the reason stays, the owner can ask.
-        if (error instanceof InferenceUnavailableError) throw error;
-      }
-      suggestions.enriched(pending.id);
-      completed++;
+    for (const [index, pending] of suggestions.awaiting(owner).entries()) {
+      await step(`suggestion-${index + 1}`, "Proposition du modèle local", async () => {
+        const session = conversations.session(owner, pending.session_id);
+        try {
+          const context = await loadContext(services, owner, session.target);
+          const { answer, model, proposal } = await askKonstruktor(llm(), context, session.target, [], pending.ask!);
+          conversations.suggest(session.id, "proposal", answer.reply, { questions: answer.questions, unsupported: answer.unsupported, proposals: proposal ? [proposal] : [], model });
+          stepOutcome({ result: { outcome: proposal ? "proposal" : "reply", kind: pending.kind } });
+        } catch (error) {
+          // Unavailable: the job waits and retries (already recorded findings stay). Anything else
+          // (no model configured, invalid answer, target gone): the reason stays, the owner can ask.
+          if (error instanceof InferenceUnavailableError) throw error;
+          stepOutcome({ state: "warning", reason: "Proposition non obtenue (modèle non configuré, réponse invalide ou cible disparue) : la suggestion garde son constat.", result: { outcome: "no-proposal", kind: pending.kind } });
+        }
+        suggestions.enriched(pending.id);
+        completed++;
+      }, { dependsOn: ["record"] });
     }
     return { findings: found.length, created, obsolete, completed };
   },

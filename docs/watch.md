@@ -63,6 +63,50 @@ ne comptent jamais dans le plafond ni l’intervalle réels. Elles ont leur prop
 plafond glissant `testMaxPerDay`, appliqué par l’écrivain sous le verrou (429 au
 dépassement ; une nouvelle tentative idempotente n’est pas refusée).
 
+## Autonomie de travail
+
+L’autonomie éditoriale est réglée sous `autonomy`, séparément de `watch` et de
+`autoPublish`. Les réglages effectifs suivent l’ordre natif → installation →
+compte → agent ; une borne technique d’installation ne peut pas être dépassée.
+`manual` n’initie aucune rédaction, `proactive` prépare les alertes majeures,
+et `autonomous` peut aussi préparer les candidats ordinaires et le bilan
+hebdomadaire. Les commandes explicites de collecte, d’évaluation et de
+préparation restent disponibles à tous les niveaux. `autoPublish` reste une
+autorisation distincte : un agent autonome peut préparer un brouillon privé sans
+le publier automatiquement.
+
+Les agents historiques gardent leur comportement autonome lors de l’introduction
+du réglage. La migration explicite matérialise cette compatibilité dans le
+frontmatter ; son mode par défaut est le plan à blanc. L’option `--apply` exige
+un dossier de sauvegarde neuf. Les nouveaux agents héritent de `proactive`.
+
+Chaque agent possède des cycles persistants de collecte et d’évaluation. Une
+collecte réseau reste partagée par source et propriétaire ; les curseurs,
+limites et évaluations restent propres à chaque agent. Les souvenirs des agents
+ne sont pas fusionnés. Une configuration d’autonomie illisible bloque ses
+actions automatiques, et les calendriers, permissions, pauses, politiques
+strictes de veille et contrôles réseau restent applicables.
+
+`autonomy.collectStrategy` et `autonomy.evaluationStrategy` acceptent `auto` ou
+`manual`. Les intervalles sont en secondes ; leurs planchers sont déclarés par
+`XI_AUTONOMY_MIN_COLLECT_SECONDS` (900 s), `XI_AUTONOMY_MIN_EVALUATION_SECONDS`
+(600 s) et `XI_WORKER_CADENCE_SECONDS` (600 s en production, 60 s en dev). Les
+valeurs par agent peuvent borner le volume à 1 000 articles intégrés et 200
+évaluations par cycle. Les commandes `collect` et `evaluate` posent une demande
+persistante, dédupliquée et exécutée par le worker normal.
+
+Le scheduler choisit d’abord un propriétaire par round-robin au sein de la bande
+de priorité la plus haute. Si ce propriétaire a une surcharge d’ordre manuel,
+sa tâche éligible la mieux classée occupe ce créneau ; le tour du propriétaire
+ne se perd pas. Les tâches actives restent jusqu’à résolution ; les tâches
+terminées, échouées, annulées et les journaux techniques sont conservés au plus
+30 jours. Les preuves copiées dans le vault, les décisions et les rapports ont
+leur propre conservation et ne dépendent jamais de la vie du job.
+
+Le nouvel enrichissement de sources est configuré par agent sous `enrichment`.
+Sa stratégie vaut `never` par défaut ; `fallback` et `always` sont explicites.
+L’enrichissement historique des publications conserve son comportement.
+
 ## Calendriers, orchestrateur et historique d’exécution
 
 Chaque ΞAgent déployé par le nouveau parcours possède deux calendriers
@@ -926,3 +970,25 @@ nom d’instance, propriétaire, URL, titre, prompt, réponse LLM, justification
 éditoriale ou message d’erreur brut (serveur, modèle, exception étrangère à Ξ) n’est journalisé. Les décisions utilisent les
 statuts `accepted`, `rejected`, `held` (en attente), `drafted` et `published`, ainsi
 que les statuts de fusion, sélection et report existants.
+
+### File des tâches des ΞAgents
+
+La vue **Supervision → Tâches** (`/dashboard/supervision?view=tasks`) expose les
+tâches du compte connecté, leur type, leur état et leur ordre prévisionnel, avec
+filtres par agent, type et statut. Une tâche en cours n'est jamais interrompue
+par les actions de file. Les contrôles Monter/Descendre permettent le
+réordonnancement au clavier ; les changements sont persistés et le déplacement
+remplace une tâche uniquement dans un créneau déjà attribué au propriétaire par
+le scheduler. Les priorités et pauses sont des surcharges de file ; la
+restauration rétablit l'ordonnancement automatique.
+
+L'historique de la vue est limité aux 30 derniers jours (50 tâches par page).
+Les lignes de file résident dans la base applicative avec les baux et doivent
+être sauvegardées avec celle-ci. Les tâches terminées, échouées ou annulées sont
+conservées 30 jours. Un ancien binaire ignore les pauses et l'ordre manuel ;
+avant un retour arrière, restaurer les surcharges automatiques dans la vue des
+tâches pour éviter des pauses non reprises ou un ordre inattendu.
+
+Validation ciblée : `pnpm test:watch` couvre les actions et la persistance de la
+file ; `pnpm test:xiagents:e2e` inclut le déplacement au clavier et vérifie son
+enregistrement via l'API.

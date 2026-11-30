@@ -169,7 +169,7 @@ test("ΞAgents browser: creation, preview, confirmation, private agent feed and 
   // A link to a section opens it on load.
   await page.goto(`${app.origin}/dashboard/xiagents/${agentId}#xiagent-watch`);
   const watch = page.getByRole("region", { name: "Veille autonome" });
-  await watch.getByText("Désactivée", { exact: true }).waitFor();
+  await watch.locator("strong").filter({ hasText: /^Désactivée$/ }).waitFor();
   await watch.getByLabel("Veille activée").check();
   await watch.getByRole("button", { name: "Enregistrer les paramètres" }).click();
   await watch.getByRole("status").filter({ hasText: "Paramètres de veille enregistrés." }).waitFor();

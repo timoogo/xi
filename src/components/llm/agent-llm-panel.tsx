@@ -2,7 +2,7 @@
 import { useId, useState } from "react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
-import { agentLLMMode, INHERIT_LLM, mergeInferenceOptions, type AgentLLMConfig, type AgentLLMMode, type AgentLLMView, type EnvironmentInstance, type ModelTestResult } from "@/lib/llm/types";
+import { agentLLMMode, INHERIT_LLM, mergeInferenceOptions, resolveInferenceOptionsDetailed, type AgentLLMConfig, type AgentLLMMode, type AgentLLMView, type EnvironmentInstance, type ModelTestResult } from "@/lib/llm/types";
 import { errorLabel, MODE_LABELS, request, RequestError, selectClass, SOURCE_LABELS, type InstanceChoice } from "./format";
 import { ModelPicker } from "./model-picker";
 import { OptionsFields } from "./options-fields";
@@ -128,7 +128,7 @@ function AgentLLMForm({ value, onChange, instances, defaultInstanceId, environme
         describedBy={`${id}-model-hint`} onChange={model => onChange({ ...value, model: model.trim() || null })} />
       <p id={`${id}-model-hint`} className="text-xs text-muted-foreground">{target?.models ? `Modèles découverts sur ${target.name}.` : "Liste non découverte : testez la connexion de l’instance dans les paramètres, ou saisissez le nom exact."}</p>
     </div>}
-    <OptionsFields value={value.options} onChange={next => onChange({ ...value, options: next })} inherited={mergeInferenceOptions(target?.options)} inheritedFrom={target ? `réglages de ${target.name}` : "valeurs par défaut"} disabled={busy} />
+    <OptionsFields value={value.options} onChange={next => onChange({ ...value, options: next })} inherited={mergeInferenceOptions(target?.options)} inheritedFrom={target ? `réglages de ${target.name}` : "valeurs par défaut"} details={resolveInferenceOptionsDetailed({ instance: target?.options, instanceKey: target?.key, agent: value.options })} disabled={busy} />
     <div className="flex flex-wrap gap-2">
       <Button type="submit" size="sm" disabled={busy || incomplete}>Enregistrer</Button>
       <Button type="button" size="sm" variant="ghost" onClick={onCancel}>Annuler</Button>

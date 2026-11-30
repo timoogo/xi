@@ -8,6 +8,7 @@ import { FeedError } from "./feeds";
 import { InferenceConfigError, InferenceUnavailableError } from "./inference";
 import type { Job } from "./jobs";
 import { FetchError } from "./net";
+import { closeOpenSteps, migrateRunSteps, purgeOrphanSteps, resetSteps } from "./steps";
 
 /**
  * Orchestration of the ΞAgents on top of the durable queue (jobs.ts):
@@ -26,7 +27,7 @@ export const OUTAGE_MS = 30 * MINUTE;
 export type Trigger = "calendar" | "manual" | "catch-up" | "major-event";
 export const TRIGGER_LABELS: Record<Trigger, string> = { calendar: "Calendrier", manual: "Manuel", "catch-up": "Rattrapage", "major-event": "Événement majeur" };
 /** Monitoring tasks follow the watch calendar; publication tasks check the publish calendar themselves. */
-export const WATCH_KINDS = ["discover-sources", "evaluate-story", "draft-candidate"] as const;
+export const WATCH_KINDS = ["discover-sources", "evaluate-story", "draft-candidate", "enrich-item"] as const;
 /** The central diffuser of the editorial queue (publisher.ts `diffuse`): one job at a time across processes. */
 export const DIFFUSION_KIND = "editorial-diffusion";
 export const PUBLISH_KINDS = ["publication-window", "weekly-review", "publish-alert", DIFFUSION_KIND] as const;
@@ -40,7 +41,7 @@ export const SYSTEM_CONCURRENCY = 1;
 /** Jobs that call the local model: they share XI_INFERENCE_CONCURRENCY across processes. */
 export const INFERENCE_KINDS = ["evaluate-story", "draft-candidate", "enrich-publication", SYSTEM_TASK_KIND] as const;
 /** Concurrency limits of every drain: the local model, and the system agents' share of it. */
-export const drainLimits = (inferenceConcurrency: number) => [{ kinds: INFERENCE_KINDS, max: inferenceConcurrency }, { kinds: [SYSTEM_TASK_KIND], max: SYSTEM_CONCURRENCY }, { kinds: [DIFFUSION_KIND], max: 1 }];
+export const drainLimits = (inferenceConcurrency: number) => [{ kinds: INFERENCE_KINDS, max: inferenceConcurrency }, { kinds: [SYSTEM_TASK_KIND], max: SYSTEM_CONCURRENCY }, { kinds: [DIFFUSION_KIND], max: 1 }, { kinds: ["enrich-item"], max: 1 }];
 /** XI_INFERENCE_CONCURRENCY (1–16, default 1): inference jobs at once, across the worker and the web server. */
 export const inferenceConcurrency = (env: Record<string, string | undefined> = process.env) => {
   const value = Number(env.XI_INFERENCE_CONCURRENCY);
@@ -86,6 +87,7 @@ export function migrateOrchestrator(db: Database.Database) {
     );
     CREATE INDEX IF NOT EXISTS xiagent_grant_agent ON xiagent_grant (agent_id, until_at);
   `);
+  migrateRunSteps(db);
 }
 
 // ---------------------------------------------------------------- errors
@@ -204,6 +206,7 @@ export function startRun(db: Database.Database, input: { id: string; jobId?: str
     .run(now, JSON.stringify({ at: now, level: "warn", message: "Tentative interrompue (redémarrage ou bail expiré) : reprise par une nouvelle tentative." }), input.jobId, input.id);
   db.prepare("INSERT OR REPLACE INTO xiagent_run (id, job_id, agent_id, owner, kind, trigger, status, attempt, max_attempts, started_at, logs) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)")
     .run(input.id, input.jobId ?? null, input.agentId, input.owner, input.kind, input.trigger, input.attempt ?? 1, input.maxAttempts ?? 1, now, JSON.stringify(logs));
+  resetSteps(db, input.id);
   return input.id;
 }
 export function logRun(db: Database.Database, id: string, entry: RunLog) {
@@ -213,6 +216,7 @@ export function finishRun(db: Database.Database, id: string, status: Exclude<Run
   if (extra.log) logRun(db, id, { at: now, level: extra.level ?? (status === "failed" ? "error" : status === "done" ? "info" : "warn"), message: extra.log });
   db.prepare("UPDATE xiagent_run SET status = ?, finished_at = ?, result = coalesce(?, result), error = ? WHERE id = ?")
     .run(status, now, extra.result === undefined ? null : JSON.stringify(extra.result), extra.error?.slice(0, 500) ?? null, id);
+  closeOpenSteps(db, id, status, now);
 }
 
 /** The owner's runs, optionally of one agent (owner-level collection runs included). Owner-scoped: never another user's. */
@@ -234,21 +238,25 @@ export function getRun(db: Database.Database, owner: string, id: string) {
 }
 
 /**
- * Retention of detailed execution logs: the agent's own setting, else the global one
- * (XI_RUN_RETENTION_DAYS, 30 days by default). Publications, their sources, drafts and
- * publication decisions live elsewhere and are not touched here.
+ * Detailed execution logs are retained for at most 30 days after an attempt
+ * finishes. Existing shorter agent/installation settings remain effective.
+ * An active job and its attempts are kept until it resolves.
  */
 export function purgeRuns(db: Database.Database, agents: readonly WatchAgent[], now: number, globalDays = DEFAULT_RETENTION_DAYS) {
   migrateOrchestrator(db);
   let purged = 0;
+  const maxDays = Math.min(DEFAULT_RETENTION_DAYS, globalDays);
+  const hasJobs = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_job'").get();
+  const inactive = hasJobs ? " AND NOT EXISTS (SELECT 1 FROM watch_job j WHERE j.id = xiagent_run.job_id AND j.state IN ('pending','running'))" : "";
   const custom = agents.filter(agent => agentSchedule(agent).retentionDays !== null);
-  for (const agent of custom) purged += db.prepare("DELETE FROM xiagent_run WHERE agent_id = ? AND status != 'running' AND started_at < ?").run(agent.id, now - agentSchedule(agent).retentionDays! * DAY).changes;
+  for (const agent of custom) purged += db.prepare(`DELETE FROM xiagent_run WHERE agent_id = ? AND status != 'running' AND coalesce(finished_at,started_at) < ?${inactive}`).run(agent.id, now - Math.min(DEFAULT_RETENTION_DAYS, agentSchedule(agent).retentionDays!) * DAY).changes;
   const placeholders = custom.map(() => "?").join(", ");
-  purged += db.prepare(`DELETE FROM xiagent_run WHERE status != 'running' AND started_at < ? ${custom.length ? `AND (agent_id IS NULL OR agent_id NOT IN (${placeholders}))` : ""}`).run(now - globalDays * DAY, ...custom.map(agent => agent.id)).changes;
-  purged += db.prepare("DELETE FROM xiagent_grant WHERE until_at < ?").run(now - globalDays * DAY).changes;
+  purged += db.prepare(`DELETE FROM xiagent_run WHERE status != 'running' AND coalesce(finished_at,started_at) < ? ${custom.length ? `AND (agent_id IS NULL OR agent_id NOT IN (${placeholders}))` : ""}${inactive}`).run(now - maxDays * DAY, ...custom.map(agent => agent.id)).changes;
+  purged += db.prepare("DELETE FROM xiagent_grant WHERE until_at < ?").run(now - maxDays * DAY).changes;
+  purgeOrphanSteps(db);
   return purged;
 }
 export const globalRetentionDays = (env: Record<string, string | undefined> = process.env) => {
   const days = Number(env.XI_RUN_RETENTION_DAYS);
-  return Number.isInteger(days) && days >= 1 && days <= 365 ? days : DEFAULT_RETENTION_DAYS;
+  return Number.isInteger(days) && days >= 1 && days <= 365 ? Math.min(days, DEFAULT_RETENTION_DAYS) : DEFAULT_RETENTION_DAYS;
 };

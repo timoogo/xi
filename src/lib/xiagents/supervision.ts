@@ -13,6 +13,8 @@ import { migrateWatchItems } from "../watch/stories";
 import { addDays, intervals, isValidTimeZone, localDate, zonedInstant, type Interval } from "./calendar";
 import { agentSchedule } from "./schedule";
 import { ACTIVITY_STATES, QUEUE_STATES, SUPERVISION_VIEWS, type ActivityState } from "./supervision-shared";
+import { parseTaskCursor, taskQueue } from "./tasks-view";
+import { readResult, RUN_STATUS_READING } from "./outcomes";
 export * from "./supervision-shared";
 
 /**
@@ -36,8 +38,9 @@ export const supervisionQuerySchema = z.object({
   month: month.optional(), date: date.optional(),
   tz: z.string().max(64).refine(isValidTimeZone, "Fuseau horaire inconnu.").optional(),
   from: date.optional(), to: date.optional(),
-  state: z.enum([...ACTIVITY_STATES, ...QUEUE_STATES]).optional(),
-  before: z.string().max(400).refine(value => parseCursor(value) !== null, "Curseur de pagination invalide.").optional(),
+  state: z.enum([...ACTIVITY_STATES, ...QUEUE_STATES, "pending", "running", "scheduled", "held", "done", "failed", "cancelled"]).optional(),
+  kind: z.string().min(1).max(80).optional(),
+  before: z.string().max(400).refine(value => parseCursor(value) !== null || parseTaskCursor(value) !== null, "Curseur de pagination invalide.").optional(),
 }).refine(query => !query.from || !query.to || query.from <= query.to, { message: "Période invalide : le début suit la fin.", path: ["from"] })
   .refine(query => !query.from || !query.to || (Date.parse(query.to) - Date.parse(query.from)) / 86_400_000 <= 92, { message: "Période trop longue (92 jours au plus).", path: ["to"] });
 export type SupervisionQuery = z.infer<typeof supervisionQuerySchema>;
@@ -67,19 +70,15 @@ const HOUR = 3_600_000;
 
 // ---------------------------------------------------------------- executions
 
-const EMPTY_OUTCOMES = new Set(["no-candidates", "no-ready", "nothing-published", "no-material", "skipped", "held", "rejected", "already-evaluated", "already-drafted", "merged", "queued", "deferred", "abandoned"]);
-/** What a recorded run amounted to, from its status and result. */
+/** What a recorded run amounted to, from its status and result: the same reading as the "Tâches" view (outcomes.ts). */
 export function activityState(status: RunStatus, result: unknown): ActivityState {
-  if (status === "failed" || status === "interrupted" || status === "lost") return "error";
-  if (status === "running" || status === "waiting" || status === "retrying") return status;
-  const value = (result ?? {}) as { outcome?: unknown; new?: unknown; proposed?: unknown };
-  if (typeof value.outcome === "string" && EMPTY_OUTCOMES.has(value.outcome)) return "empty";
-  if (value.new === 0 || value.proposed === 0) return "empty";
-  return "done";
+  if (status !== "done") return RUN_STATUS_READING[status]?.activity ?? "error";
+  const { kind } = readResult(result);
+  return kind === "warning" ? "warning" : kind === "refusal" ? "empty" : "done";
 }
 const DECISION_STATE: Record<string, ActivityState> = { published: "done", selected: "done", deferred: "waiting", abandoned: "empty", skipped: "empty" };
 const ARBITRATION_STATE: Record<ArbitrationStatus, ActivityState> = { pending: "waiting", favorable: "done", refused: "done", unavailable: "error", disabled: "empty", expired: "empty", obsolete: "empty" };
-const STATUS_OF: Partial<Record<ActivityState, RunStatus[]>> = { error: ["failed", "interrupted", "lost"], waiting: ["waiting"], retrying: ["retrying"], running: ["running"], done: ["done"], empty: ["done"] };
+const STATUS_OF: Partial<Record<ActivityState, RunStatus[]>> = { error: ["failed"], waiting: ["waiting", "interrupted"], retrying: ["retrying", "lost"], running: ["running"], done: ["done"], empty: ["done"], warning: ["done"] };
 
 export type ActivityItem = {
   type: "run" | "decision" | "arbitration"; id: string; at: number; end: number | null; agentId: string | null; kind: string; state: ActivityState;
@@ -274,6 +273,9 @@ export function supervision(db: Database.Database, owner: string, allAgents: rea
   if (query.view === "queue") {
     const state = QUEUE_STATES.find(value => value === query.state);
     return { ...base, view: "queue" as const, state: state ?? null, ...editorialQueue(db, owner, agents, { state, now, diffusion }) };
+  }
+  if (query.view === "tasks") {
+    return { ...base, view: "tasks" as const, ...taskQueue(db, owner, agents, { agent: query.agent, kind: query.kind, state: query.state, before: query.before, now }) };
   }
   const fromDate = query.from ?? addDays(query.to ?? today, -6), toDate = query.to ?? (query.from ? addDays(query.from, 6) : today);
   const state = ACTIVITY_STATES.find(value => value === query.state);

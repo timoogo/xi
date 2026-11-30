@@ -102,7 +102,7 @@ test("supervision: HTTP projection scoped to the viewer, kept across a restart; 
   await page.getByText(/aucun horaire n’est réservé à l’avance/).waitFor();
   const happened = page.getByRole("list", { name: "Exécutions et décisions" });
   await happened.locator('[data-state="error"]').getByText("Error: flux injoignable").waitFor();
-  await happened.locator('[data-activity="run"][data-state="empty"]').getByText("Sans suite (aucune actualité pertinente)").waitFor();
+  await happened.locator('[data-activity="run"][data-state="empty"]').getByText("Sans suite", { exact: true }).waitFor();
 
   await page.getByRole("link", { name: "Queue éditoriale" }).click();
   await page.waitForURL(/view=queue/);

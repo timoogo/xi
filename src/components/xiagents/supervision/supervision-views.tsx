@@ -2,14 +2,15 @@ import Link from "next/link";
 import { cn } from "@/lib/utils";
 import { localMinutes, formatTime, type Interval } from "@/lib/xiagents/calendar";
 import { RUN_KIND_LABELS } from "@/lib/xiagents/runs";
-import { ACTIVITY_STATE_LABELS, QUEUE_STATE_LABELS, supervisionHref, type ActivityState, type SupervisionParams } from "@/lib/xiagents/supervision-shared";
+import { ACTIVITY_RESULT, ACTIVITY_STATE_LABELS, QUEUE_STATE_LABELS, supervisionHref, type ActivityState, type SupervisionParams } from "@/lib/xiagents/supervision-shared";
 import type { ActivityItem, CalendarDay, DayLane, QueueRow } from "@/lib/xiagents/supervision";
+import { TaskStatusBadge } from "./task-status-badge";
 
 /** Read-only views of the supervision page (server components: no client state, no polling). */
 type Names = { agents: Map<string, string>; topics: Map<string, string> };
 
 const STATE_STYLE: Record<ActivityState, string> = {
-  done: "bg-emerald-600", empty: "bg-muted-foreground/50", waiting: "bg-amber-500", retrying: "bg-orange-500", running: "bg-sky-500", error: "bg-destructive",
+  done: "bg-emerald-600", empty: "bg-muted-foreground/50", warning: "bg-orange-500", waiting: "bg-amber-500", retrying: "bg-orange-500", running: "bg-sky-500", error: "bg-destructive",
 };
 const DECISION_LABELS: Record<string, string> = {
   "decision:published": "Publication", "decision:deferred": "Publication reportée", "decision:abandoned": "Publication abandonnée", "decision:skipped": "Publication non tentée", "decision:selected": "Sélection hebdomadaire",
@@ -25,8 +26,9 @@ const hours = (value: number) => `${Number.isInteger(value) ? value : value.toFi
 export function Empty({ children }: { children: React.ReactNode }) {
   return <p className="rounded-xl border border-dashed p-6 text-center text-sm text-muted-foreground">{children}</p>;
 }
+/** Same badge (icon, label, colours) as the "Tâches" view; STATE_STYLE stays for timeline and heatmap dots. */
 export function StateBadge({ state }: { state: ActivityState }) {
-  return <span data-state={state} className="inline-flex items-center gap-1.5 text-xs font-medium"><span aria-hidden className={cn("size-2 rounded-full", STATE_STYLE[state])} />{ACTIVITY_STATE_LABELS[state]}</span>;
+  return <TaskStatusBadge state={ACTIVITY_RESULT[state]} label={ACTIVITY_STATE_LABELS[state]} className="text-xs" />;
 }
 
 // ---------------------------------------------------------------- month

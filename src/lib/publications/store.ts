@@ -279,7 +279,7 @@ export function createPublicationStore({ vault, db, now = () => new Date() }: { 
       db.exec("DELETE FROM feed_follow");
       for (const { id, effective } of settings) for (const author of effective.following) insert.run(id, author);
       if (old !== JSON.stringify(db.prepare("SELECT * FROM feed_follow ORDER BY viewer_id, author_id").all())) bumpIndexGeneration(db);
-    })();
+    }).immediate();
     indexedAt = Date.now();
   }
 
@@ -512,7 +512,7 @@ export function createPublicationStore({ vault, db, now = () => new Date() }: { 
     messages: z.array(z.object({ body: z.string().trim().min(1).max(10_000), sources: z.array(z.number().int().min(0)).min(1).max(20) }).strict()).min(1).max(10),
     sources: z.array(z.object({
       url: z.string().max(2_000).refine(value => /^https?:\/\//i.test(value), "URL http(s) attendue."), title: z.string().trim().min(1).max(300), publisher: z.string().trim().min(1).max(200),
-      publishedAt: day.optional(), accessedAt: day, facts: z.array(z.string().trim().min(1).max(1_000)).min(1).max(30), reservations: z.array(z.string().trim().min(1).max(1_000)).max(10),
+      publishedAt: day.optional(), accessedAt: day, facts: z.array(z.string().trim().min(1).max(1_000)).min(1).max(30), reservations: z.array(z.string().trim().min(1).max(1_000)).max(10), provenance: z.array(z.unknown()).max(30).optional(),
     }).strict()).min(1).max(20),
     watch: z.record(z.string(), z.unknown()),
   }).strict();
@@ -906,7 +906,7 @@ export function createPublicationStore({ vault, db, now = () => new Date() }: { 
       db.prepare("DELETE FROM feed_managed_agent WHERE viewer_id = ?").run(viewer.id);
       for (const id of managedAgents) db.prepare("INSERT INTO feed_managed_agent VALUES (?, ?)").run(viewer.id, id);
       bumpIndexGeneration(db);
-    })();
+    }).immediate();
     const effective = effectiveSocial(await readSocial(vault, viewer), agents);
     // Refresh the shared SQL permission projection used by the graph and conversations.
     const existing = db.prepare<[string], {author_id:string}>("SELECT author_id FROM feed_follow WHERE viewer_id = ? ORDER BY author_id").all(viewer.id).map(row => row.author_id);
@@ -916,7 +916,7 @@ export function createPublicationStore({ vault, db, now = () => new Date() }: { 
       const insert = db.prepare("INSERT INTO feed_follow(viewer_id, author_id) VALUES (?, ?)");
       for (const author of following) insert.run(viewer.id, author);
       bumpIndexGeneration(db);
-    })();
+    }).immediate();
     return { effective, viewer: {id: viewer.id, following, managedAgents} };
   }
 
@@ -1110,7 +1110,7 @@ export function createPublicationStore({ vault, db, now = () => new Date() }: { 
         const insert = db.prepare("INSERT INTO feed_follow(viewer_id, author_id) VALUES (?, ?)");
         for (const author of effective.following) insert.run(viewer.id, author);
         bumpIndexGeneration(db);
-      })();
+      }).immediate();
       return settings;
     });
   }

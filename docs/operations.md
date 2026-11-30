@@ -36,7 +36,11 @@ avec elle.
 | `XI_EDITORIAL_DIFFUSION` | `queue` | `legacy` : retour arrière vers les créneaux individuels par ΞAgent (voir [Retour arrière](#retour-arrière)). |
 | `XI_WATCH_CONCURRENCY` | `2` | Tâches simultanées par passe du worker. |
 | `XI_INFERENCE_CONCURRENCY` | `1` | Tâches d’inférence simultanées, tous processus confondus (agents système compris, part bornée). |
-| `XI_RUN_RETENTION_DAYS` | `30` | Rétention des journaux d’exécution (`xiagent_run`). |
+| `XI_RUN_RETENTION_DAYS` | `30` | Rétention technique demandée pour `xiagent_run`, plafonnée à 30 jours par la politique V1. |
+| `XI_WORKER_CADENCE_SECONDS` | `600` | Cadence déclarée des passes ; doit correspondre au timer systemd (60 en développement). |
+| `XI_AUTONOMY_MIN_COLLECT_SECONDS` | `900` | Plancher installation des cycles de collecte, borné aussi par la cadence worker. |
+| `XI_AUTONOMY_MIN_EVALUATION_SECONDS` | `600` | Plancher installation des cycles d’évaluation, borné aussi par la cadence worker. |
+| `XI_ENRICH_MAX_STRATEGY` | `never` | Plafond d’installation du nouvel enrichissement des sources (`never`, `fallback`, `always`). |
 | `XI_WATCH_LOG_LEVEL` | `info` | Seuil des journaux JSON du worker. |
 | `XI_INFERENCE_URL`, `XI_INFERENCE_API`, `XI_INFERENCE_MODEL`, `XI_INFERENCE_TIMEOUT_MS` | absents | Serveur d’inférence de l’installation (facultatif ; sinon instances configurées par compte). Voir [llm.md](llm.md). |
 | `XI_INFERENCE_ALLOW`, `XI_LLM_ALLOWED_HOSTS` | absents | Adresses publiques autorisées / restriction des destinations d’inférence. Jamais de repli vers un service cloud. |

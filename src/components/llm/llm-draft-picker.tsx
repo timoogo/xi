@@ -1,6 +1,6 @@
 "use client";
 import { useId } from "react";
-import { mergeInferenceOptions, type AgentLLMDraft } from "@/lib/llm/types";
+import { mergeInferenceOptions, resolveInferenceOptionsDetailed, type AgentLLMDraft } from "@/lib/llm/types";
 import { selectClass, type InstanceChoice } from "./format";
 import { ModelPicker } from "./model-picker";
 import { OptionsFields } from "./options-fields";
@@ -48,7 +48,7 @@ export function LLMDraftPicker({ value, onChange, instances, defaultInstanceId, 
       <ModelPicker key={target?.id ?? "none"} id={`${id}-model`} models={target?.models ?? null} value={value.model}
         empty={`modèle par défaut${target?.defaultModel ? ` (${target.defaultModel})` : ""}`} onChange={model => onChange({ ...value, model })} />
     </div>
-    <OptionsFields value={value.options} onChange={options => onChange({ ...value, options })} inherited={mergeInferenceOptions(target?.options)} inheritedFrom={target ? `réglages de ${target.name}` : "configuration globale"} />
+    <OptionsFields value={value.options} onChange={options => onChange({ ...value, options })} inherited={mergeInferenceOptions(target?.options)} inheritedFrom={target ? `réglages de ${target.name}` : "configuration globale"} details={resolveInferenceOptionsDetailed({ instance: target?.options, instanceKey: target?.key, agent: value.options })} />
     {error && <p id={`${id}-error`} className="text-xs text-destructive">{error}</p>}
   </fieldset>;
 }

@@ -306,6 +306,8 @@ test("collector: pending and approved sources, never denied ones, conditional re
   assert.deepEqual(stories.map(s => [s.item_count, s.publisher_count, s.independent_count]), [[3, 3, 2], [1, 1, 1]], "AFP copies count once");
   assert.equal(stories[0].first_published_at, "2026-01-15T09:00:00.000Z");
   // Discovery: a domain cited by two approved sources becomes a proposal, not a collected source.
+  clock += MIN; // Round-robin may have deferred discovery until the source fetches completed.
+  await run();
   const proposals = (await sources.list("alice")).sources.filter(s => s.proposedBy === `agent:${agentId}`);
   assert.equal(proposals.length, 1);
   assert.deepEqual([proposals[0].status, proposals[0].url, proposals[0].publisher, proposals[0].topicIds], ["proposed", `${server.base("newsite.test")}/rss.xml`, "Nouveau Site", [topicId]]);
@@ -335,6 +337,7 @@ test("collector: pending and approved sources, never denied ones, conditional re
   assert.deepEqual((db.prepare("SELECT outcome FROM watch_fetch_log WHERE source_id = ? ORDER BY id DESC LIMIT 1").get(a.id) as { outcome: string }).outcome, "not-modified", "ETag survives the restart");
   // robots.txt refusal is logged and retried after a day.
   const r = await approve(sources, "alice", { url: `${server.base("news-r.test")}/rss`, publisher: "Robots", topicIds: [topicId] });
+  clock += 15 * MIN; // The new source is picked up by the agent's next collection cycle.
   await run();
   assert.equal(server.count("news-r.test /rss"), 0);
   assert.deepEqual([sourceState(db, r.id)!.last_outcome, sourceState(db, r.id)!.next_fetch_at - clock], ["robots", 86_400_000]);

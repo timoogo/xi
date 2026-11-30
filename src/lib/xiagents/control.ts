@@ -4,8 +4,9 @@ import { z } from "zod";
 import type { AccountStore } from "../accounts/store";
 import { TopicError } from "../topics/types";
 import { prepareDraft } from "../watch/drafting";
+import { requestCycle } from "../watch/cycles";
 import { relaunchEvaluation, relaunchHeld } from "../watch/evaluate";
-import { createJobQueue, PRIORITY } from "../watch/jobs";
+import { createJobQueue } from "../watch/jobs";
 import { catchUp, finishRun, grant, startRun } from "../watch/orchestrator";
 import type { SourceStore } from "../watch/sources";
 
@@ -28,7 +29,7 @@ async function ownedAgent(accounts: AccountStore, owner: string, id: string) {
 export const controlSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("pause"), resumeAt: z.iso.datetime().nullable(), resumeWith: z.enum(["now", "catch-up"]) }).strict(),
   z.object({ action: z.literal("resume"), resumeWith: z.enum(["now", "catch-up"]) }).strict(),
-  z.object({ action: z.literal("run"), task: z.enum(["watch", "reanalyze-held"]), storyId: z.undefined().optional() }).strict(),
+  z.object({ action: z.literal("run"), task: z.enum(["watch", "collect", "evaluate", "reanalyze-held"]), storyId: z.undefined().optional() }).strict(),
 ]).or(z.object({ action: z.literal("run"), task: z.enum(["reanalyze", "prepare"]), storyId: z.string().min(1).max(200) }).strict());
 
 export async function control({ db, accounts, sources, now = () => new Date() }: Deps, owner: string, id: string, input: unknown) {
@@ -61,14 +62,16 @@ export async function control({ db, accounts, sources, now = () => new Date() }:
   if (!agent.active || !agent.watch.valid || !agent.watch.policy.enabled) throw new TopicError("Veille inactive : activez le ΞAgent avant une exécution manuelle.", 409);
   const queue = createJobQueue(db, () => now().getTime());
   const runId = randomUUID();
-  if (command.task === "watch") {
-    // One hour of monitoring outside the calendar: collection now, then evaluation and drafting by the next passes.
-    grant(db, { id: `manual:${runId}`, agentId: id, owner, kind: "manual", from: at, until: at + HOUR, reason: "Veille lancée manuellement." }, at);
+  if (command.task === "watch" || command.task === "collect" || command.task === "evaluate") {
+    if (agent.autonomy && !agent.autonomy.ok) throw new TopicError("Configuration d’autonomie illisible.", 409);
+    const kind = command.task === "evaluate" ? "evaluate" : "collect";
     const topics = new Set([agent.primaryTopicId, ...agent.secondaryTopicIds]);
-    const collectable = (await sources.collectable()).filter(source => source.owner === owner && source.topicIds.some(topic => topics.has(topic)));
-    for (const source of collectable) queue.enqueue({ kind: "collect-source", key: `collect-source:manual:${runId}:${source.id}`, payload: { sourceId: source.id, owner, agentId: id, trigger: "manual" }, runAfter: at, maxAttempts: 3, priority: PRIORITY.manual });
-    const log = collectable.length ? `Veille manuelle : ${collectable.length} collecte(s) planifiée(s) ; évaluation et rédaction autorisées hors calendrier pendant 1 h. Exécution au prochain passage du worker.` : "Veille manuelle : aucune source approuvée ou en attente à collecter.";
-    return { runId: record("manual-watch", log, { sources: collectable.length, until: new Date(at + HOUR).toISOString() }), planned: collectable.length };
+    const planned = kind === "collect" ? (await sources.collectable()).filter(source => source.owner === owner && source.topicIds.some(topic => topics.has(topic))).length : 1;
+    requestCycle(db, agent, kind, at, runId);
+    // The request schedules a normal cycle; the grant admits that cycle outside its calendar.
+    grant(db, { id: `manual:${runId}`, agentId: id, owner, kind: "manual", from: at, until: at + HOUR, reason: "Veille lancée manuellement." }, at);
+    const log = `Cycle ${kind} demandé ; exécution au prochain passage du worker, sous réserve de la politesse des sources.`;
+    return { runId: record(command.task === "watch" ? "manual-watch" : `manual-${kind}`, log, { until: new Date(at + HOUR).toISOString() }), planned };
   }
   if (command.task === "reanalyze-held") {
     const { relaunched, skipped } = relaunchHeld(db, queue, agent, at, runId);

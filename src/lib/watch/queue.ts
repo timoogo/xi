@@ -89,7 +89,7 @@ export function syncEditorialQueue(db: Database.Database, now: number) {
       if (done) published++; else withdrawn++;
     }
     return { added, published, withdrawn };
-  })();
+  }).immediate();
 }
 
 export function readyItems(db: Database.Database) {

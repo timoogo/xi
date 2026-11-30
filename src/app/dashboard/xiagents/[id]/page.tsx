@@ -29,6 +29,7 @@ import { agentSchedule, nextPublishOpening, nextWatchOpening, publishOpen, watch
 import { getFeedAuthors, getPublicationStore } from "@/lib/publications/server";
 import { getAppDatabase } from "@/lib/auth";
 import { watchDiagnostics } from "@/lib/watch/diagnostics";
+import { taskQueue } from "@/lib/xiagents/tasks-view";
 import { autoPublishEnabled, getWatchServices, inferenceStatus, publicPublishingEnabled } from "@/lib/watch/server";
 export const metadata = { title: "Ξ | Gestion du ΞAgent" };
 export default async function XiAgentPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ cursor?: string; runsBefore?: string }> }) {
@@ -50,6 +51,7 @@ export default async function XiAgentPage({ params, searchParams }: { params: Pr
   const now = Date.now();
   const iso = (value: number | null) => value === null ? null : new Date(value).toISOString();
   const runs = agentRuns(getAppDatabase(), user.id, id, Number(runsBefore) || undefined);
+  const taskSummary = agent ? taskQueue(getAppDatabase(), user.id, [agent], { agent: id, now }) : null;
   const when = (value: string | null) => value ? new Date(value).toLocaleString("fr-FR", { timeZone: "Europe/Paris", dateStyle: "medium", timeStyle: "short" }) : "aucune";
   const control = agent?.schedule ? { enabled: agent.watch.valid && agent.watch.policy.enabled, paused: agent.watch.policy.paused, active: agent.active, pause: agent.pause ?? null,
     status: { watchOpen: watchOpen(agent, now), publishOpen: publishOpen(agent, now), nextWatch: iso(nextWatchOpening(agent, now)), nextPublish: iso(nextPublishOpening(agent, now)) } } : null;
@@ -91,6 +93,12 @@ export default async function XiAgentPage({ params, searchParams }: { params: Pr
       <AvatarPanel agentId={id} name={account.name} initial={avatar} current={current} />
     </DashboardSection>
     <DashboardSection id="xiagent-debug" title="Historique et outils de debug" icon={<Bug />}>
+      <section aria-labelledby="xiagent-task-summary" className="space-y-2 border-b p-4">
+        <h3 id="xiagent-task-summary" className="font-semibold">File de tâches</h3>
+        <p className="text-sm text-muted-foreground">{taskSummary ? `${taskSummary.running.length} en cours · ${taskSummary.pending.length} à venir · ${taskSummary.held.length} en pause` : "Aucune tâche active."}</p>
+        {taskSummary?.pending.slice(0, 5).map(task => <p key={task.id} className="text-sm">{task.title}</p>)}
+        <Link className="text-sm underline" href={`/dashboard/supervision?view=tasks&agent=${encodeURIComponent(id)}`}>Gérer la file de tâches de cet ΞAgent</Link>
+      </section>
       <RunHistory agentId={id} runs={runs} retentionDays={agent ? agentSchedule(agent).retentionDays ?? globalRetentionDays() : globalRetentionDays()} />
       {account.editorial?.active ? <PublicationGenerator agentId={id} candidates={draftableCandidates(getAppDatabase(), id)} drafts={watch.drafts} llm={llmView.resolution} />
         : <p className="border-b p-4">Complétez et activez ce ΞAgent depuis la liste pour générer des publications.</p>}

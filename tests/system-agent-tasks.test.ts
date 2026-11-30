@@ -208,6 +208,7 @@ test("system tasks never starve editorial jobs: aging, the system share of infer
   const service = tasks(model().llm, { autorun: false });
   const queue = createJobQueue(db, now);
   queue.enqueue({ kind: "evaluate-story", key: "evaluate:old", payload: { agentId: "editorial" }, runAfter: now() - 40 * 60_000 });
+  db.prepare("UPDATE watch_job SET created_at = ? WHERE key = ?").run(now() - 40 * 60_000, "evaluate:old");
   for (let i = 0; i < 3; i++) await service.request(`user-${i}`, "konstruktor", probe());
   const inference = ["evaluate-story", SYSTEM_TASK_KIND];
   // An editorial evaluation waiting 40 minutes ranks above fresh interactive requests.
