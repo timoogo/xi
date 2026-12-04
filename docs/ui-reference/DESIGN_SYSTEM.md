@@ -28,6 +28,31 @@ Les tokens sont définis dans `src/app/globals.css` en OKLCH et exposés à Tail
 | `ring` | `oklch(0.708 0 0)` | `oklch(0.556 0 0)` | focus |
 | `chart-2` | `oklch(0.6 0.118 184.704)` | `oklch(0.696 0.17 162.48)` | liens/CTA du feed (`text-chart-2`) |
 
+### Couleur d'accent
+
+La variante active est choisie dans `src/lib/theme/accent.ts` (`accentConfig.variant`) : `acid-green`, `orange`, `electric-blue`, `purple`, `yellow`, `pink` ou `monochrome` ; `orange` est la variante par défaut. Le layout racine écrit `--xi-accent` et `--xi-accent-foreground` ; les composants n'utilisent que les tokens sémantiques, qui retombent sur le thème en `monochrome` :
+
+| Token | Valeur | Usage |
+|---|---|---|
+| `mascot` | accent, sinon `foreground` | Bloub vivant des pages d'authentification |
+| `highlight` / `highlight-foreground` | accent et texte sombre, sinon transparent et `foreground` | mot surligné (« Your rules. ») |
+
+Aucune couleur d'accent n'est écrite dans les composants (vérifié par `tests/accent.test.ts`). Le dashboard ne l'utilise pas encore.
+
+### Authentification
+
+`src/components/auth/auth-shell.tsx` encadre login et register : identité à gauche (60 %), formulaire à droite (40 %), empilés sous `lg`. Direction brutaliste et monochrome : angles droits, champs bordés `foreground/50`, focus en contour plein, pas de séparateurs décoratifs ; l'accent ne touche que le Bloub et le surlignage.
+
+Le lien « Forgot password? » (après le champ mot de passe) ouvre `src/components/password-recovery-dialog.tsx`, aux mêmes codes : angles droits, bordures `foreground/50`. Si l’API Clipboard est absente (contexte non sécurisé, par exemple une adresse du réseau local) ou refusée, le bouton de copie n’affiche pas de succès : la commande est sélectionnée et une notification invite à la copier à la main. Avec `prefers-reduced-motion`, cette fenêtre et le menu du thème apparaissent sans zoom ni glissement (`motion-reduce:animate-none!`) ; le Bloub reste immobile au centre de sa scène et la page ne fait que s’estomper. Sur ces pages, les notifications Sonner démarrent sous le bouton de thème (`offset` limité à `/auth/*` dans `src/lib/providers/toaster.tsx`), sans changement de leur apparence.
+
+### Langue et internationalisation
+
+Décision produit (TIM-152) : l’interface et les annonces d’accessibilité sont en anglais. Les pages d’authentification, la commande `pnpm auth:reset-password` et les métadonnées racine sont traduites ; le dashboard existant reste en français jusqu’à l’internationalisation.
+
+Chaque zone déclare donc sa langue effective : `<html lang="en">` par défaut (racine, accueil, 404), `lang="en"` sur le cadre d’authentification et `lang="fr"` sur la racine du layout du dashboard, présent dès le HTML serveur. Le composant `DocumentLanguage` (`src/components/document-language.tsx`) reporte la langue de la zone affichée sur `<html>` : c’est elle que suivent les contenus portés dans `<body>` (menus, dialogues, notifications) et elle reste juste lors des navigations côté client (connexion vers le dashboard, déconnexion vers la connexion), où le layout racine n’est pas rendu à nouveau.
+
+L’internationalisation viendra après le MVP, avec un système de traductions reposant sur des fichiers Markdown (`.md`). Rien n’est encore développé : pas de bibliothèque i18n, de clés ni de détection de langue. D’ici là, tout nouveau texte d’interface est écrit en anglais. La documentation du dépôt reste en français.
+
 Le rayon de base est `0.625rem`; les variantes sont calculées en `sm`, `md`, `lg`, `xl`. Les arrondis ne sont pas uniformes : `rounded-full` pour navigation, avatars et CTA sociaux, `rounded-md` pour champs/boutons, `rounded-lg` pour panneaux et dialogues, `rounded-xl/2xl` pour certaines surfaces de découverte et l’aperçu Bloub.
 
 ### Exception publications

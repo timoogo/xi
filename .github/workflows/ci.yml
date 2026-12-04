@@ -48,7 +48,7 @@ jobs:
       matrix:
         include:
           - group: core
-            suites: publications accounts avatars llm topics
+            suites: publications accounts avatars llm topics password-reset
           - group: graph
             suites: graph
           - group: agents
@@ -156,7 +156,7 @@ jobs:
         run: |
           "$XI_E2E_CHROME" --version
           status=0
-          for suite in e2e topics:e2e accounts:e2e avatars:e2e xiagents:e2e; do
+          for suite in e2e topics:e2e accounts:e2e avatars:e2e password-reset:e2e xiagents:e2e; do
             echo "::group::pnpm test:$suite"
             pnpm "test:$suite" || { status=1; echo "::error::test:$suite failed"; }
             echo "::endgroup::"

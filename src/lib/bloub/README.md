@@ -11,7 +11,12 @@ package in `node_modules/bloub-react/LICENSE.md`.
 - `config.ts` — strict validation against the library catalogs, defaults.
 - `presets.ts` — deterministic appearance from a 128-bit seed.
 - `state-mapping.ts` — activity → `BloubBot` props (closed eyes, busy eyes).
-- `src/components/bloub/` — avatar, editor preview and studio-style editor.
+- `morph.ts` — free Bloub geometry for the loader: catalog radii morphed sample by sample, the
+  library's fitted eye positions (checked against bloub-react by tests/bloub-loader.test.tsx).
+- `choreography.ts` — the loader's seeded travel and morph machines, pure apart from the RNG.
+  Its stage is a rectangle that `setStage` can move at any time without resetting the Bloub
+  (the auth shell widens it to the whole screen while a form waits).
+- `src/components/bloub/` — avatar, editor preview, studio-style editor and `BloubLoader`.
 
 Nothing here imports Ξ code: the host decides the activity and stores the
 configuration. `bloub-react` is pinned to an exact version because the closed

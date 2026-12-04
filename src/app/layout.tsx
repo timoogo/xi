@@ -3,6 +3,7 @@ import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import { ThemeProvider } from "@/components/themes/theme-provider";
 import { SonnerToaster } from "@/lib/providers/toaster";
+import { accentCss } from "@/lib/theme/accent";
 
 
 const geistSans = Geist({
@@ -16,19 +17,19 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Ξ | Votre espace privé",
-  description: "Ξ (Xi) — votre espace privé de veille personnelle.",
+  title: "Ξ | Your private space",
+  description: "Ξ (Xi) — your private space for personal monitoring.",
   openGraph: {
-    title: "Ξ | Votre espace privé",
-    description: "Votre espace Ξ privé.",
+    title: "Ξ | Your private space",
+    description: "Your private Ξ space.",
     siteName: "Xi",
-    locale: "fr_FR",
+    locale: "en_US",
     type: "website",
   },
   twitter: {
     card: "summary",
-    title: "Ξ | Votre espace privé",
-    description: "Votre espace Ξ privé.",
+    title: "Ξ | Your private space",
+    description: "Your private Ξ space.",
   },
   icons: { icon: "/xi.svg", apple: "/xi.svg" },
 };
@@ -39,7 +40,11 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="fr" suppressHydrationWarning>
+    <html lang="en" suppressHydrationWarning>
+      <head>
+        {/* The active accent (a constant from the config file), before first paint. */}
+        <style id="xi-accent" dangerouslySetInnerHTML={{ __html: accentCss() }} />
+      </head>
       <body
         className={`${geistSans.variable} ${geistMono.variable} antialiased`}
       >

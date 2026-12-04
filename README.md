@@ -6,7 +6,7 @@ Xi est un projet personnel de veille intelligente basé sur [Twitty](https://git
 
 ## MVP actuel
 
-- Authentification locale Better Auth + SQLite : inscription, connexion et déconnexion.
+- Authentification locale Better Auth + SQLite : inscription, connexion, déconnexion et réinitialisation du mot de passe par l’administrateur (terminal local).
 - Profil privé affichant le nom, l’email, l’avatar et un identifiant dérivé du compte connecté.
 - Fil Markdown « Pour vous » et « Abonnements », préférences explicites, conversations et synchronisation SSE.
 - Navigation responsive et modes clair/sombre conservés.
@@ -49,7 +49,29 @@ pnpm dev
 
 Ouvrir `http://localhost:3000/auth/register`. L’inscription utilise nom, email, mot de passe et confirmation, sans téléphone, et connecte immédiatement le nouveau compte. La connexion suivante utilise seulement email et mot de passe. Les mots de passe sont hachés par Better Auth (scrypt) ; les sessions sont stockées dans SQLite, avec cookies HttpOnly, SameSite=Lax et Secure en HTTPS. Les sessions durent sept jours et sont renouvelées selon les règles Better Auth. La déconnexion révoque la session en base et efface son cookie.
 
-Le middleware effectue une redirection rapide sans cookie ; le layout serveur du tableau de bord vérifie la session en base, y compris si le cookie est falsifié, expiré ou révoqué. Les Server Actions utilisent le plugin officiel `nextCookies` ; les endpoints Better Auth sont servis sous `/api/auth/*`. Les protections d’origine et la limitation de débit Better Auth sont activées. Il n’y a pas encore de vérification d’email ni de récupération de mot de passe par email.
+Le middleware effectue une redirection rapide sans cookie ; le layout serveur du tableau de bord vérifie la session en base, y compris si le cookie est falsifié, expiré ou révoqué. Les Server Actions utilisent le plugin officiel `nextCookies` ; les endpoints Better Auth sont servis sous `/api/auth/*`. Les protections d’origine et la limitation de débit Better Auth sont activées. Il n’y a pas de vérification d’email ni de récupération de mot de passe par email ; un administrateur peut réinitialiser un mot de passe depuis le terminal (voir ci-dessous).
+
+Les pages de connexion et d’inscription partagent un même cadre et un Bloub animé qui devient l’écran d’attente pendant la connexion : voir [l’identité visuelle et la couleur d’accent](docs/ui-reference/DESIGN_SYSTEM.md) et le [module Bloub](src/lib/bloub/README.md).
+
+### Réinitialisation d’un mot de passe (administrateur, terminal local)
+
+```bash
+pnpm auth:reset-password
+```
+
+La commande demande l’adresse e-mail du compte, le nouveau mot de passe puis sa confirmation (saisies masquées, jamais affichées ni journalisées), et enfin une confirmation explicite (`yes`). L’ancien mot de passe n’est pas demandé. Ses messages sont en anglais, comme l’interface. Elle utilise la même base que l’application (`AUTH_DATABASE_PATH`, lu depuis `.env.local`) et les primitives Better Auth : hachage configuré (scrypt), adaptateur interne et transaction (`@better-auth/core`, même version que `better-auth`). Le nouveau mot de passe respecte les mêmes longueurs que l’inscription (8 à 128 caractères).
+
+- Le compte doit exister et posséder des identifiants de connexion par mot de passe ; sinon rien n’est modifié (aucun identifiant n’est créé).
+- Toutes les sessions existantes du compte sont révoquées : il faut se reconnecter partout. Les autres comptes et données ne sont pas touchés.
+- Le changement du mot de passe et la révocation des sessions forment une seule transaction SQLite : une erreur ou une interruption (Ctrl+C, Ctrl+D, réponse autre que `yes`) ne laisse aucune modification partielle.
+- La commande refuse de s’exécuter sans terminal interactif (entrée redirigée, script, CI).
+- Rien n’est écrit avant la réponse `yes` : la base est ouverte telle quelle, sans la créer, sans migration ni changement de mode de journalisation. Un chemin `AUTH_DATABASE_PATH` inexistant, un fichier qui n’est pas une base SQLite ou un schéma Better Auth en retard (lancer d’abord `pnpm db:migrate`) sont refusés avant toute question. Les erreurs de configuration (`BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`) s’affichent en une ligne, sans trace d’exécution.
+- Saisie en mode brut : Retour arrière efface le dernier caractère, Ctrl+U efface la ligne ; les flèches, Début, Fin, Suppr et autres séquences d’échappement sont ignorées (pas de déplacement du curseur, rien n’est inséré). Un collage (mode « bracketed paste ») est inséré sans ses retours à la ligne et ne valide donc pas la saisie ; ce qui est tapé ou collé d’avance est conservé pour les questions suivantes. Ctrl+C ou Ctrl+D interrompent sans rien modifier.
+- Aucun e-mail n’est envoyé. Better Auth monte toutefois ses routes de réinitialisation sous `/api/auth` (`/request-password-reset`, `/reset-password`, `/reset-password/:token`) ; elles sont inopérantes ici, car aucune fonction d’envoi (`sendResetPassword`) n’est configurée : la demande répond `400 RESET_PASSWORD_DISABLED` et aucun jeton n’est jamais émis, si bien qu’un jeton forgé est refusé (`400 INVALID_TOKEN`, ou redirection `?error=INVALID_TOKEN`).
+
+La page de connexion propose un lien « Forgot password? » qui ouvre une fenêtre rappelant cette commande (avec bouton de copie) ; elle n’appelle aucune API et n’exécute rien.
+
+Tests (bases SQLite temporaires, aucune réinitialisation réelle) : `pnpm test:password-reset` (logique, puis la vraie commande dans un pseudo-terminal via `script` d’util-linux : frappe, corrections, touches de navigation, collage, saisie anticipée, interruptions, refus, base à migrer, chemin absent, configuration invalide) ; interface et HTTP (Chrome headless, build courant requis) : `pnpm test:password-reset:e2e` (fenêtre, copie refusée ou indisponible, routes Better Auth réelles, cookie d’une session existante refusé après réinitialisation).
 
 ### Initialisation, conservation et retour arrière
 
@@ -69,6 +91,7 @@ pnpm build
 pnpm exec tsc --noEmit
 pnpm test:publications
 pnpm test:auth
+pnpm test:password-reset
 pnpm test:e2e
 pnpm start
 ```
@@ -99,9 +122,9 @@ Les tests vérifient aussi le rendu du compte courant, les états vides et l’i
 | Job | Contenu |
 | --- | --- |
 | Quality (lint, types) | `pnpm lint`, `pnpm exec tsc --noEmit` |
-| Tests (core / graph / agents) | `test:publications accounts avatars llm topics`, `test:graph`, `test:xiagents watch` en parallèle ; chaque suite s’exécute même si une précédente échoue, le job échoue si l’une échoue |
+| Tests (core / graph / agents) | `test:publications accounts avatars llm topics password-reset`, `test:graph`, `test:xiagents watch` en parallèle ; chaque suite s’exécute même si une précédente échoue, le job échoue si l’une échoue |
 | Build and server tests | `pnpm build`, puis `test:auth` (dont l’arrêt de `next start` avec des flux SSE en cours de connexion et des connexions ouvertes sans requête) et `test:xiagents:pages` sur ce build |
-| Browser E2E | Chrome stable installé par `browser-actions/setup-chrome`, `XI_E2E_CHROME` pointant sur son binaire, build, puis `test:e2e`, `test:topics:e2e`, `test:accounts:e2e`, `test:avatars:e2e`, `test:xiagents:e2e`, un fichier à la fois (`--test-concurrency=1`, placé dans chaque script `*:e2e` avant la liste des fichiers : après elle, Node l’ignore et lance les fichiers en parallèle) |
+| Browser E2E | Chrome stable installé par `browser-actions/setup-chrome`, `XI_E2E_CHROME` pointant sur son binaire, build, puis `test:e2e`, `test:topics:e2e`, `test:accounts:e2e`, `test:avatars:e2e`, `test:password-reset:e2e`, `test:xiagents:e2e`, un fichier à la fois (`--test-concurrency=1`, placé dans chaque script `*:e2e` avant la liste des fichiers : après elle, Node l’ignore et lance les fichiers en parallèle) |
 
 Isolation et sécurité :
 

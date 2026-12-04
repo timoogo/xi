@@ -37,6 +37,11 @@
   --color-popover: var(--popover);
   --color-card-foreground: var(--card-foreground);
   --color-card: var(--card);
+  /* Accent tokens. --xi-accent(-foreground) come from src/lib/theme/accent.ts; without them
+     (the monochrome variant) each token falls back to the theme's own colours. */
+  --color-mascot: var(--xi-accent, var(--foreground));
+  --color-highlight: var(--xi-accent, transparent);
+  --color-highlight-foreground: var(--xi-accent-foreground, var(--foreground));
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
