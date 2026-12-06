@@ -1,16 +1,18 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
-import { isIP, type LookupFunction } from "node:net";
+import { isIP } from "node:net";
 import { InferenceConfigError, isLocalAddress } from "../watch/inference";
-import { FetchError, USER_AGENT, type Fetcher, type FetchResponse } from "../watch/net";
+import { FetchError, pinAddress, pinnedLookup, USER_AGENT, type Fetcher, type FetchResponse } from "../watch/net";
 
 /**
  * Destination policy of LLM providers (server side only). Provider URLs are configured by owners,
  * so the server must never become an HTTP proxy towards arbitrary hosts:
- * - every resolved address must be local (loopback, private networks, Tailscale CGNAT, IPv6 ULA)
- *   or an IP listed by the operator in XI_INFERENCE_ALLOW; link-local (cloud metadata) and public
- *   addresses are refused, and the connection is pinned to the checked address (no DNS rebinding);
+ * - the connection only goes to a resolved address that is local (loopback, private networks,
+ *   Tailscale CGNAT, IPv6 ULA) or an IP listed by the operator in XI_INFERENCE_ALLOW; link-local
+ *   (cloud metadata) and public addresses are never used. A name resolving to both (dual-stack LAN
+ *   host with a global IPv6, e.g. homelab.local) uses its accepted address only, and the connection
+ *   is pinned to it (no DNS rebinding); a name without any accepted address is refused;
  * - XI_LLM_ALLOWED_HOSTS (optional, "host" or "host:port", comma-separated) restricts further the
  *   hosts owners may use, e.g. on an installation with several accounts;
  * - fixed endpoints only (callers build the paths), no redirect, bounded responses and deadlines.
@@ -66,13 +68,7 @@ export function createProviderFetch(policy: DestinationPolicy, { resolve = (host
     const deadline = Date.now() + timeoutMs;
     const hostname = url.hostname.replace(/^\[|\]$/g, "");
     const addresses = isIP(hostname) ? [{ address: hostname, family: isIP(hostname) }] : await resolve(hostname).catch(() => { throw new FetchError("network", "Nom de domaine introuvable."); });
-    if (!addresses.length) throw new FetchError("network", "Nom de domaine introuvable.");
-    if (addresses.some(entry => !acceptAddress(policy, entry.address))) throw new FetchError("blocked-address", "Adresse réseau non autorisée.");
-    const pinned = addresses[0];
-    const lookup = ((_host: string, options: { all?: boolean }, callback: (...args: unknown[]) => void) => {
-      if (options?.all) callback(null, [{ address: pinned.address, family: pinned.family }]);
-      else callback(null, pinned.address, pinned.family);
-    }) as unknown as LookupFunction;
+    const lookup = pinnedLookup(pinAddress(addresses, address => acceptAddress(policy, address), "accepted-only"));
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new FetchError("timeout", "Délai dépassé.");
 
