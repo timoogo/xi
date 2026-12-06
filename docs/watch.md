@@ -103,8 +103,34 @@ terminées, échouées, annulées et les journaux techniques sont conservés au 
 30 jours. Les preuves copiées dans le vault, les décisions et les rapports ont
 leur propre conservation et ne dépendent jamais de la vie du job.
 
-Le nouvel enrichissement de sources est configuré par agent sous `enrichment`.
-Sa stratégie vaut `never` par défaut ; `fallback` et `always` sont explicites.
+### Enrichissement des sources
+
+Certains flux ne publient que des titres (les flux de sujets de nature.com ont
+une `<description/>` vide) : sans enrichissement, leurs articles restent
+`held` avec « Aucun contenu exploitable ». Un texte est exploitable à partir de
+25 mots et 120 caractères (`src/lib/watch/usable.ts`), titre répété et marques
+de troncature retirés.
+
+La stratégie se règle sous `enrichment`, au niveau du compte ou du ΞAgent
+(section Veille de sa page, ou API décrite dans [xiagents.md](xiagents.md#configuration-de-lenrichissement-des-sources)) :
+
+| Stratégie | Effet |
+|---|---|
+| `never` (défaut natif) | Aucun enrichissement : seul le résumé du flux est évalué. |
+| `fallback` | Les articles des 72 dernières heures dont le résumé du flux n’est pas exploitable sont enrichis (résumé de la page, Crossref, Europe PMC) ; le résumé enrichi n’est utilisé que si celui du flux ne l’est pas. |
+| `always` | Tous les articles récents sont enrichis et l’évaluation attend l’enrichissement ; le texte du flux et le résumé enrichi sont fournis ensemble. |
+
+L’installation peut plafonner la stratégie (`XI_ENRICH_MAX_STRATEGY`) et
+restreindre les fournisseurs (`XI_ENRICH_PROVIDERS`), voir
+[operations.md](operations.md). Les requêtes respectent `robots.txt` et un
+espacement par fournisseur : les premiers résultats arrivent au fil des passes
+du worker. L’évaluation attend un enrichissement en cours pendant au plus
+30 minutes après la première détection de l’actualité ; au-delà, elle est
+retenue (`held`). Dès qu’un enrichissement aboutit, les candidats retenus des
+actualités concernées sont réévalués automatiquement : activer `fallback`
+débloque donc aussi les articles des 72 dernières heures déjà retenus, au
+rythme de l’enrichissement.
+
 L’enrichissement historique des publications conserve son comportement.
 
 ## Calendriers, orchestrateur et historique d’exécution
