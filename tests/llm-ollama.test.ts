@@ -191,10 +191,11 @@ test("network: no redirect, no public or link-local destination, operator host l
   }
   assert.equal(validateBaseUrl(" http://192.168.1.188:11434 ", policy).href, "http://192.168.1.188:11434/");
   assert.equal(validateBaseUrl("http://mac-mini.local:11434/ollama", policy).href, "http://mac-mini.local:11434/ollama/");
-  // A host name resolving to a public address (or a mix: rebinding) is refused before connecting.
+  // A host name without any local address (public, cloud metadata) is refused before connecting;
+  // mixed resolutions are covered in llm-address-pinning.test.ts.
   const resolvingTo = (...addresses: string[]) => createProviderFetch(policy, { resolve: async () => addresses.map(address => ({ address, family: 4 })) });
   await assert.rejects(createOllamaClient({ baseUrl: "http://cloud.example:11434", policy, fetch: resolvingTo("104.18.6.192") }).version(), code(InferenceConfigError, "blocked"));
-  await assert.rejects(createOllamaClient({ baseUrl: "http://pi.test:11434", policy, fetch: resolvingTo("192.168.1.188", "93.184.216.34") }).version(), code(InferenceConfigError, "blocked"));
+  await assert.rejects(createOllamaClient({ baseUrl: "http://pi.test:11434", policy, fetch: resolvingTo("93.184.216.34", "169.254.169.254") }).version(), code(InferenceConfigError, "blocked"));
   // An explicitly allowed public IP is accepted.
   assert.ok(validateBaseUrl("http://203.0.113.10:11434", { allow: ["203.0.113.10"], hosts: null }));
   // XI_LLM_ALLOWED_HOSTS restricts further, by host or host:port; local addresses alone no longer suffice.
