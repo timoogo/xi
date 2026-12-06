@@ -3,6 +3,18 @@ export const PRIORITY = { ordinary: 0, manual: 5, major: 10 } as const;
 export const AGING_MS = 6 * 60_000;
 export const MAX_AGING = 20;
 export const BAND_WIDTH = 5;
+/** Jobs that call the local model ("system-task" is orchestrator.ts `SYSTEM_TASK_KIND`). */
+export const INFERENCE_KINDS = ["evaluate-story", "draft-candidate", "enrich-publication", "system-task"] as const;
+const inference = new Set<string>(INFERENCE_KINDS);
+export const isInference = (kind: string) => inference.has(kind);
+/**
+ * Fairness ledger a claim of this kind rotates on: turns at the model (`llm:<key>`) are kept apart from other work, so
+ * an agent's tasks that do not infer never spend its turn at the model; a claim made with a whole pass ahead has its
+ * own (`pass:<key>`, see jobs.ts `claim`).
+ */
+export function ledgerKey(fairKey: string, kind: string, wholePass = false) {
+  return isInference(kind) ? `${wholePass ? "pass" : "llm"}:${fairKey}` : fairKey;
+}
 export const STAGE_BONUS: Record<string, number> = { "draft-candidate": PRIORITY.major - 1 };
 export type Candidate = {
   id: string; kind: string; rowid: number; fairKey: string; owner: string | null;

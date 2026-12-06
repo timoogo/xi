@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import { nextJob, PRIORITY, type Candidate } from "./scheduling";
+import { ledgerKey, nextJob, PRIORITY, type Candidate } from "./scheduling";
 export { AGING_MS, BAND_WIDTH, MAX_AGING, PRIORITY, STAGE_BONUS } from "./scheduling";
 
 /**
@@ -138,10 +138,11 @@ export function createJobQueue(db: Database.Database, now: () => number = Date.n
    * Kinds whose concurrency limit is reached are skipped. BEGIN IMMEDIATE: one claimer at a time across processes.
    * Jobs that need a whole pass (`full_pass`: cut by the end of an earlier pass, or stopped at a checkpoint
    * because the rest of their work did not fit) are claimed only with `fullPass` (a claim made with a whole pass
-   * ahead), so they are never cut again for lack of time. Whole-pass claims rotate between fair keys on their own
-   * ledger (`pass:<key>`): the key least recently given a whole pass gets this one and spends it on its own job
-   * needing a whole pass, if it has one. Their priority thus holds within their owner's turn, never across
-   * owners, and every key with due work gets a whole pass in turn. Other claims rotate on the usual ledger.
+   * ahead), so they are never cut again for lack of time. Each fair key has separate turns (scheduling.ts
+   * `ledgerKey`): at the model (`llm:<key>`, inference kinds), for a whole pass (`pass:<key>`, inference kinds
+   * claimed with a whole pass ahead) and for other work (`<key>`), so a key's tasks that do not infer never spend
+   * its turn at the model. The key whose turn it is spends a whole pass on its own job needing one, if it has
+   * one: that priority holds within its owner's turn, never across owners, and every key gets a whole pass in turn.
    */
   const claimTransaction = db.transaction((wanted: string[], leaseMs: number, limits: readonly ConcurrencyLimit[], fullPass: boolean) => {
     const at = now();
@@ -165,24 +166,25 @@ export function createJobQueue(db: Database.Database, now: () => number = Date.n
         for (const row of exhausted) finish.run("Lease expired after the last attempt.", at, row.id);
         continue;
       }
-      const keyOf = (row: Due) => row.fair_key ?? "legacy";
+      const keyOf = (row: Due) => ledgerKey(row.fair_key ?? "legacy", row.kind, fullPass);
       const candidates = (list: Due[]): Candidate[] => list.map(row => ({ id: row.id, kind: row.kind, rowid: row.rowid, fairKey: keyOf(row), owner: row.owner,
         priority: row.priority, createdAt: row.created_at,
         override: row.manual_rank !== null || row.override_priority !== null ? { rank: row.manual_rank, priority: row.override_priority } : null }));
-      const ledger = (key: string) => fullPass ? `pass:${key}` : key;
       const servedAt = new Map(db.prepare<[], { fair_key: string; last_served_at: number }>("SELECT fair_key, last_served_at FROM watch_fairness").all().map(row => [row.fair_key, row.last_served_at]));
-      const served = new Map(rows.map(row => [keyOf(row), servedAt.get(ledger(keyOf(row))) ?? 0]));
+      const served = new Map(rows.map(row => [keyOf(row), servedAt.get(keyOf(row)) ?? 0]));
       const turn = nextJob(candidates(rows), served, at);
       if (!turn) return null;
-      // A whole pass goes first to the job of this key that needs one, if any.
-      const whole = fullPass ? rows.filter(row => row.full_pass === 1 && keyOf(row) === turn.slot.fairKey) : [];
+      // A whole pass goes first to the job of this fair key that needs one, if any.
+      const fairKey = (row: Due) => row.fair_key ?? "legacy";
+      const turnKey = fairKey(rows.find(row => keyOf(row) === turn.slot.fairKey)!);
+      const whole = fullPass ? rows.filter(row => row.full_pass === 1 && fairKey(row) === turnKey) : [];
       const pick = whole.length ? nextJob(candidates(whole), served, at)! : turn;
       const row = rows.find(item => item.id === pick.job.id)!;
       const token = randomUUID();
       db.prepare("UPDATE watch_job SET state = 'running', attempts = attempts + 1, lease_token = ?, lease_until = ?, updated_at = ? WHERE id = ?")
         .run(token, at + leaseMs, at, row.id);
       // Monotonic even when several claims happen in the same millisecond.
-      const key = ledger(pick.slot.fairKey);
+      const key = pick.slot.fairKey;
       const previous = servedAt.get(key) ?? null;
       const latest = Math.max(0, ...servedAt.values());
       const current = Math.max(at, latest + 1);

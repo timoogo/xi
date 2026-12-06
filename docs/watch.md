@@ -98,7 +98,14 @@ persistante, dédupliquée et exécutée par le worker normal.
 Le scheduler choisit d’abord un propriétaire par round-robin au sein de la bande
 de priorité la plus haute. Si ce propriétaire a une surcharge d’ordre manuel,
 sa tâche éligible la mieux classée occupe ce créneau ; le tour du propriétaire
-ne se perd pas. Les tâches actives restent jusqu’à résolution ; les tâches
+ne se perd pas. Chaque clé d’équité a des tours séparés dans `watch_fairness` :
+l’accès au modèle (`llm:<clé>`, tâches qui infèrent : évaluation, rédaction,
+enrichissement de publication, tâches système), les passes entières
+(`pass:<clé>`, voir plus bas) et le reste du travail (`<clé>`). Un agent qui
+collecte ou découvre des sources ne dépense donc pas son tour au modèle, et une
+tâche qui infère mais n’a finalement pas appelé le modèle (arrêtée par ses
+gardes, par exemple faute de contenu exploitable) le rend aussitôt. Ces tours
+sont en base : ils survivent à un redémarrage du worker. Les tâches actives restent jusqu’à résolution ; les tâches
 terminées, échouées, annulées et les journaux techniques sont conservés au plus
 30 jours. Les preuves copiées dans le vault, les décisions et les rapports ont
 leur propre conservation et ne dépendent jamais de la vie du job.
@@ -857,8 +864,8 @@ passes concurrentes ne prennent jamais la même tâche.
   pourtant une passe entière, l’arrêt compte comme une tentative échouée : après
   sa dernière tentative, elle échoue visiblement (« plus longue que la durée
   maximale d’une passe ») au lieu de boucler.
-- Les passes entières tournent entre agents sur un tour qui leur est propre
-  (`pass:<agent>` dans `watch_fairness`) : chaque passe commence par l’agent qui
+- Les passes entières des tâches qui infèrent tournent entre agents sur un tour
+  qui leur est propre (`pass:<agent>` dans `watch_fairness`) : chaque passe commence par l’agent qui
   n’en a pas eu depuis le plus longtemps, qui la consacre à sa tâche qui en a
   besoin (arrêtée en fin de passe ou à son point de contrôle), s’il en a une. La
   priorité d’une telle tâche vaut donc dans le tour de son agent, jamais devant

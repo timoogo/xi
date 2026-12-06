@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import type { WatchAgent } from "../accounts/types";
 import { systemAgentDefinition } from "../system-agents/registry";
-import { nextJob, type Candidate, type Reason } from "../watch/scheduling";
+import { ledgerKey, nextJob, type Candidate, type Reason } from "../watch/scheduling";
 import { migrateWatchJobs } from "../watch/jobs";
 import { activeGrants, admit } from "../watch/orchestrator";
 import { readResult } from "./outcomes";
@@ -124,7 +124,7 @@ export function taskQueue(db: Database.Database, owner: string, agents: readonly
   const candidateRows = db.prepare<[number], TaskRow>(`SELECT j.rowid,j.id,j.kind,j.key,j.payload,j.state,j.priority,j.run_after,j.attempts,j.max_attempts,j.last_error,j.result,j.created_at,j.updated_at,j.fair_key,j.owner,
     o.manual_rank,o.priority AS override_priority,o.held_at,o.updated_at AS override_at FROM watch_job j
     LEFT JOIN watch_job_override o ON o.job_id=j.id AND o.owner=j.owner WHERE j.state='pending' AND j.run_after<=?`).all(options.now).filter(row => row.held_at === null);
-  const candidates: Candidate[] = candidateRows.map(row => ({ id: row.id, kind: row.kind, rowid: row.rowid, fairKey: row.fair_key ?? "legacy", owner: row.owner ?? (typeof safeJson(row.payload).agentId === "string" ? agentById.get(String(safeJson(row.payload).agentId))?.owner ?? null : null), priority: row.priority, createdAt: row.created_at, override: row.manual_rank !== null || row.override_priority !== null ? { rank: row.manual_rank, priority: row.override_priority } : null }));
+  const candidates: Candidate[] = candidateRows.map(row => ({ id: row.id, kind: row.kind, rowid: row.rowid, fairKey: ledgerKey(row.fair_key ?? "legacy", row.kind), owner: row.owner ?? (typeof safeJson(row.payload).agentId === "string" ? agentById.get(String(safeJson(row.payload).agentId))?.owner ?? null : null), priority: row.priority, createdAt: row.created_at, override: row.manual_rank !== null || row.override_priority !== null ? { rank: row.manual_rank, priority: row.override_priority } : null }));
   const candidateById = new Map(candidateRows.map(row => [row.id, row]));
   const allAgents = db.prepare<[], { fair_key: string; last_served_at: number }>("SELECT fair_key,last_served_at FROM watch_fairness").all();
   const served = new Map(allAgents.map(row => [row.fair_key, row.last_served_at]));

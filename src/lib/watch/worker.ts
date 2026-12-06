@@ -9,6 +9,7 @@ import { createJobQueue, retryDelay, PRIORITY, type ConcurrencyLimit, type Job, 
 import { DIFFUSION_KIND, SYSTEM_TASK_KIND } from "./orchestrator";
 import { activeGrants, admit, attemptEstimates, catchUp, checkpointEstimates, classifyError, drainLimits, finishRun, globalRetentionDays, INFERENCE_KINDS, jobAgent, jobTrigger, OUTAGE_MS, purgeRuns, reconcileRuns, startRun, type Admission } from "./orchestrator";
 import { inferenceProgress, withSteps } from "./steps";
+import { isInference } from "./scheduling";
 import { agentSchedule, publishOpen, watchOpen } from "../xiagents/schedule";
 export { PRIORITY };
 import { collectHandler, discoverHandler, planDiscovery } from "./collect";
@@ -201,6 +202,8 @@ export async function drainJobs({ queue, handlers, leaseMs = 5 * 60_000, maxJobs
           }
         } finally { if (!leased) clearInterval(renew); if (timer) clearTimeout(timer); if (cutTimer) clearTimeout(cutTimer); shutdown?.removeEventListener("abort", onShutdown); }
         if (!applied && runId) record("lost", { log: "Bail perdu : un autre processus a repris la tâche." });
+        // A task of an inference kind that did not call the model gives its turn at the model back (scheduling.ts `ledgerKey`).
+        if (applied && isInference(job.kind) && !scope.inferred()) queue.restoreTurn(job.turn);
         summary[applied ? outcome : "lost"]++;
         scope.emit({ event: "task.end", status: applied ? outcome : "lost", durationMs: Math.round(performance.now() - startedAt), level: outcome === "failed" ? "error" : outcome === "done" ? "info" : "warn", ...failure });
       } finally { scope.close(); }
