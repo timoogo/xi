@@ -114,3 +114,42 @@ test("an evaluation can ask for pending enrichment on a database where enrichmen
   assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_item_enrichment'").get());
   db.close();
 });
+
+test("enrich-item waits for a short provider spacing in the task, and defers a long one", async () => {
+  const { enrichItemHandler } = await import("../src/lib/watch/enrichment/service");
+  const { migrateWatchItems } = await import("../src/lib/watch/stories");
+  const { migrateWatchCandidates } = await import("../src/lib/watch/evaluate");
+  const { FetchError } = await import("../src/lib/watch/net");
+  const html = '<meta name="citation_abstract" content="Machine learning models trained on clinical cohorts predicted the response to immunotherapy in two independent validation sets, with limits discussed by the authors and no clinical use yet.">';
+  const run = async (retryIn: number[]) => {
+    const db = new Database(":memory:");
+    migrateWatchItems(db); migrateWatchCandidates(db); migrateEnrichment(db);
+    let clock = 1_800_000_000_000;
+    const slept: number[] = [];
+    let calls = 0;
+    const fetch = (async (url: string) => {
+      calls++;
+      const wait = retryIn.shift();
+      if (wait !== undefined) throw new FetchError("throttled", "Fournisseur à ménager : nouvelle tentative plus tard.", null, clock + wait);
+      return { status: 200, url, headers: { "content-type": "text/html" }, body: Buffer.from(html) };
+    }) as unknown as PoliteFetch;
+    const handler = enrichItemHandler({ db, fetch, now: () => clock, contact: null, sleep: async ms => { slept.push(ms); clock += ms; } });
+    const job = { id: "j", kind: "enrich-item", key: "k", payload: { target: { kind: "url", key: "www.nature.com/articles/x", url: "https://www.nature.com/articles/x" }, providers: ["page"] }, attempts: 1, maxAttempts: 3 } as never;
+    return { result: await handler(job), slept, calls, records: db.prepare("SELECT provider, status FROM enrichment_record").all() };
+  };
+  // Spacing of 5 s (the polite fetch default): waited inside the task, then enriched in the same pass.
+  const short = await run([5_000]);
+  assert.equal(short.result.status, "done");
+  assert.deepEqual(short.slept, [5_000]);
+  assert.equal(short.calls, 2);
+  assert.deepEqual(short.records, [{ provider: "page", status: "done" }]);
+  // Retry-After of an hour: never waited in the task, the job is deferred as before.
+  const long = await run([3_600_000]);
+  assert.equal(long.result.status, "wait");
+  assert.deepEqual(long.slept, []);
+  assert.deepEqual(long.records, []);
+  // Slot taken again and again by another process: a few short waits, then deferred.
+  const busy = await run([5_000, 5_000, 5_000, 5_000]);
+  assert.equal(busy.result.status, "wait");
+  assert.deepEqual(busy.slept, [5_000, 5_000, 5_000]);
+});
