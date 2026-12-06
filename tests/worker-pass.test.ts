@@ -128,7 +128,7 @@ test("a cut task is never claimed late in a pass, only with a whole pass ahead",
   assert.equal(s.queue.claim(["long"], 60_000, [], { fullPass: true })?.key, "long");
 });
 
-test("a task longer than a whole pass fails visibly after its attempts instead of being pushed back forever", async () => {
+test("a task that validates nothing in a whole pass fails visibly after its attempts instead of being pushed back forever", async () => {
   const s = setup();
   const handlers: Record<string, Handler> = { endless: async () => { await taskSleep(10_000); return { status: "done" }; } };
   s.enqueue("endless", "endless", undefined, 2);
@@ -191,4 +191,31 @@ test("a stopped task that ignores cancellation is waited for before its job move
   const job: Job = s.job("stubborn");
   assert.equal(job.state, "pending", "its result after the cut is not taken: the next attempt resumes from what it validated");
   assert.equal(job.fullPass, true);
+});
+
+test("a task that progresses (an inference step validated) is never failed for its cuts, even with the whole pass", async t => {
+  const s = setup();
+  const ollama = await slowOllama(t, 150);
+  assert.ok(ollama.binding.ok);
+  const binding = ollama.binding;
+  const validated = new Set<string>();
+  const handlers: Record<string, Handler> = {
+    stages: async () => {
+      for (const stage of ["relevance", "extraction"] as const) {
+        if (validated.has(stage)) continue;
+        await step(stage, stage, () => binding.inference.complete({ model: "qwen3:1.7b", system: "s", prompt: "p", stage }));
+        validated.add(stage);
+      }
+      return { status: "done" };
+    },
+  };
+  s.enqueue("stages", "stages", undefined, 1);
+  // Whole pass of 250 ms: relevance (150 ms) validated, extraction cut.
+  const first = await drainJobs({ queue: s.queue, handlers, control: s.control, passEnd: Date.now() + 250 });
+  assert.equal(first.interrupted, 1);
+  assert.deepEqual([...validated], ["relevance"]);
+  assert.equal(s.job("stages").state, "pending");
+  assert.equal(s.job("stages").attempts, 0, "a single allowed attempt is still there");
+  await drainJobs({ queue: s.queue, handlers, control: s.control, passEnd: Date.now() + 250 });
+  assert.equal(s.job("stages").state, "done");
 });

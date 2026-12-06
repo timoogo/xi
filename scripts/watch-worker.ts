@@ -107,9 +107,10 @@ async function main() {
       return;
     }
     const canEvaluate = (agent: WatchAgent) => shouldPlanInference(bindSafely(llm, agent));
-    // The pass is over at 8 min, with room before the next timer run: tasks still running are stopped then
-    // (their inference call cancelled) and resumed at a later pass from their validated stages.
-    const passEnd = Date.now() + 8 * 60_000;
+    // The pass is over after XI_WATCH_PASS_SECONDS (8 min by default, for a timer every 10 min): tasks still
+    // running are stopped then (their inference call cancelled) and resumed at a later pass from their validated stages.
+    const passSeconds = Number(process.env.XI_WATCH_PASS_SECONDS);
+    const passEnd = Date.now() + (Number.isInteger(passSeconds) && passSeconds >= 60 && passSeconds <= 3_600 ? passSeconds : 480) * 1_000;
     console.log(JSON.stringify(await tick({ db, accounts, sources, handlers, enrichment: discovery, reviews, canEvaluate, now, observer: event => logger({ ...event, ...(event.event === "worker.start" ? settings : {}) }), deadline: passEnd, passEnd, concurrency: positive(process.env.XI_WATCH_CONCURRENCY, 2), inferenceConcurrency })));
   } finally {
     db.close();

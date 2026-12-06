@@ -35,6 +35,7 @@ avec elle.
 | `XI_WATCH_AUTOPUBLISH_PUBLIC` | absent | `true`, **avec** `XI_WATCH_AUTOPUBLISH=true` : autorise aussi la publication publique des ΞAgents qui l’ont confirmée. |
 | `XI_EDITORIAL_DIFFUSION` | `queue` | `legacy` : retour arrière vers les créneaux individuels par ΞAgent (voir [Retour arrière](#retour-arrière)). |
 | `XI_WATCH_CONCURRENCY` | `2` | Tâches simultanées par passe du worker. |
+| `XI_WATCH_PASS_SECONDS` | `480` | Durée maximale d’une passe du worker (60 à 3600 s), à garder sous l’intervalle du minuteur. Une tâche encore en cours à la fin est arrêtée, son appel au modèle annulé, et reprise au début d’une passe suivante à partir de ses étapes validées. |
 | `XI_INFERENCE_CONCURRENCY` | `1` | Tâches d’inférence simultanées, tous processus confondus (agents système compris, part bornée). |
 | `XI_RUN_RETENTION_DAYS` | `30` | Rétention technique demandée pour `xiagent_run`, plafonnée à 30 jours par la politique V1. |
 | `XI_WORKER_CADENCE_SECONDS` | `600` | Cadence déclarée des passes ; doit correspondre au timer systemd (60 en développement). |

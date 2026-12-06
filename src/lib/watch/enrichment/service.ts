@@ -5,7 +5,8 @@ import { accountConfig } from "../../config/account-store";
 import type { WatchAgent } from "../../accounts/types";
 import { enrichmentDomain, type EnrichmentSettings } from "../../xiagents/enrichment-config";
 import { createJobQueue, type Job, type JobQueue } from "../jobs";
-import { FetchError, type PoliteFetch } from "../net";
+import { taskSleep } from "../events";
+import { FetchError, TaskAbortedError, type PoliteFetch } from "../net";
 import { canonicalUrl } from "../stories";
 import type { SourceStore } from "../sources";
 import { step as track, stepOutcome } from "../steps";
@@ -20,9 +21,9 @@ const DAY = 86_400_000, RECENT = 72 * 3_600_000, MAX_ATTEMPTS = 3;
  * A provider's spacing (polite fetch: 5 s or Crawl-delay per origin) shorter than this is waited for
  * inside the task, a few times at most: deferring the job instead only resumes it at the next worker
  * pass, about one article per pass. Longer waits (Retry-After, blocked host) still defer the job.
+ * The wait ends at once if the worker stops the task (`taskSleep`).
  */
 const SHORT_WAIT_MS = 15_000, SHORT_WAITS = 3;
-const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const PROVIDERS = ["page", "crossref", "europepmc"] as const satisfies readonly ProviderId[];
 const allActive = (env: Record<string, string | undefined>) => {
   const raw = env.XI_ENRICH_PROVIDERS;
@@ -122,7 +123,7 @@ function wakeEvaluations(db: Database.Database, queue: JobQueue, target: Target,
   }
 }
 
-export function enrichItemHandler({ db, fetch, now = Date.now, contact = process.env.XI_ENRICH_CONTACT ?? null, sleep = pause }: { db: Database.Database; fetch: PoliteFetch; now?: () => number; contact?: string | null; sleep?: (ms: number) => Promise<void> }): (job: Job) => Promise<{ status: "done"; result: unknown } | { status: "wait"; until: Date; reason: string }> {
+export function enrichItemHandler({ db, fetch, now = Date.now, contact = process.env.XI_ENRICH_CONTACT ?? null, sleep = taskSleep }: { db: Database.Database; fetch: PoliteFetch; now?: () => number; contact?: string | null; sleep?: (ms: number) => Promise<void> }): (job: Job) => Promise<{ status: "done"; result: unknown } | { status: "wait"; until: Date; reason: string }> {
   const queue = createJobQueue(db, now);
   /** Retries after a short spacing wait; the polite fetch checks the origin's slot again each time. */
   async function politely<T>(work: () => Promise<T>): Promise<T> {
@@ -211,6 +212,8 @@ export function enrichItemHandler({ db, fetch, now = Date.now, contact = process
           });
           if (sufficient) return "break";
         } catch (error) {
+          // A stopped task is not a provider failure: nothing is recorded, the next attempt asks again.
+          if (error instanceof TaskAbortedError) throw error;
           if (error instanceof FetchError && error.code === "throttled") {
             stepOutcome({ state: "waiting", reason: "Fournisseur à ménager : enrichissement différé.", result: { code: error.code } });
             return waitResult(error.retryAt ?? now() + 60_000, "Fournisseur à ménager : enrichissement différé.");

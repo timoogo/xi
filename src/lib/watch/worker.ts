@@ -8,7 +8,7 @@ import type { PublicationStore } from "../publications/store";
 import { createJobQueue, retryDelay, PRIORITY, type ConcurrencyLimit, type Job, type JobQueue } from "./jobs";
 import { DIFFUSION_KIND, SYSTEM_TASK_KIND } from "./orchestrator";
 import { activeGrants, admit, attemptEstimates, catchUp, classifyError, drainLimits, finishRun, globalRetentionDays, INFERENCE_KINDS, jobAgent, jobTrigger, OUTAGE_MS, purgeRuns, reconcileRuns, startRun, type Admission } from "./orchestrator";
-import { withSteps } from "./steps";
+import { inferenceProgress, withSteps } from "./steps";
 import { agentSchedule, publishOpen, watchOpen } from "../xiagents/schedule";
 export { PRIORITY };
 import { collectHandler, discoverHandler, planDiscovery } from "./collect";
@@ -66,8 +66,10 @@ const settled = (work: Promise<unknown>) => new Promise<void>(resolve => {
  *   server stops generating. Handlers keep what they validated (evaluation stages, enrichment
  *   records): the next attempt resumes from there. The task is not counted as an attempt and is
  *   flagged to be claimed first at the start of a later pass, with the whole pass ahead;
- * - a task cut although it had the whole pass is longer than a pass: the cut counts as a failed
- *   attempt, so it ends visibly (failed after its last attempt) instead of being pushed back forever.
+ * - a task cut although it had the whole pass resumes the same way as long as it progresses (it
+ *   validated an inference step in this pass). Without any progress in a whole pass it cannot fit in
+ *   one: the cut then counts as a failed attempt, so it ends visibly (failed after its last attempt)
+ *   instead of being pushed back forever.
  * The first claim of each lane is made with the whole pass ahead and never filtered by estimate.
  */
 export async function drainJobs({ queue, handlers, leaseMs = 5 * 60_000, maxJobs = 50, deadline = Infinity, passEnd, clock = Date.now, concurrency = 1, limits = [], control, observer }: {
@@ -113,6 +115,7 @@ export async function drainJobs({ queue, handlers, leaseMs = 5 * 60_000, maxJobs
         renew.unref();
         const timer = admission?.allowed && admission.deadline !== null ? setTimeout(() => stop(new Interrupted(admission.deadline!, "Fin de plage de veille et tolérance dépassées : tâche interrompue proprement, reprise à la prochaine ouverture.")), Math.max(0, admission.deadline - clock())) : null;
         timer?.unref();
+        const segmentStart = clock();
         const cutTimer = passEnd !== undefined ? setTimeout(() => stop(new Interrupted(clock(), "Fin de la passe du worker : tâche interrompue proprement, reprise au début d’une prochaine passe à partir des étapes validées.", true)), Math.max(0, passEnd - clock())) : null;
         cutTimer?.unref();
         let applied: boolean;
@@ -131,10 +134,10 @@ export async function drainJobs({ queue, handlers, leaseMs = 5 * 60_000, maxJobs
         } catch (error) {
           // Nothing is written for a stopped task until it has really stopped: no late write after its job moved on.
           if (error instanceof Interrupted) await settled(work);
-          if (error instanceof Interrupted && error.cut && wholePass) {
+          if (error instanceof Interrupted && error.cut && wholePass && !(runId && inferenceProgress(control!.db, runId, segmentStart))) {
             // Longer than a whole pass: a failed attempt, so it cannot be pushed back forever; still first at the next pass.
             const final = job.attempts >= job.maxAttempts;
-            const message = "Tâche plus longue que la durée maximale d’une passe du worker, même en disposant de toute la passe.";
+            const message = "Tâche plus longue que la durée maximale d’une passe du worker : aucune étape validée en disposant de toute la passe.";
             failure = { errorType: "Interrupted", errorCode: "pass-exceeded", errorKind: "timeout", cause: "pass-exceeded" };
             applied = queue.fail(job, new Error(message), { fullPass: true }); outcome = final ? "failed" : "retried";
             record(final ? "failed" : "retrying", { error: message, log: final ? `Échec définitif après la dernière tentative : ${message}` : `${message} Nouvel essai au début d’une prochaine passe, à partir des étapes validées.` });

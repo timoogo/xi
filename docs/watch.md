@@ -825,8 +825,23 @@ RandomizedDelaySec=60
 WantedBy=timers.target
 ```
 
-Une passe s’arrête de prendre des tâches après 8 minutes ; les baux couvrent une
-passe plus longue et deux passes concurrentes ne prennent jamais la même tâche.
+Une passe dure au plus `XI_WATCH_PASS_SECONDS` (8 minutes par défaut) ; deux
+passes concurrentes ne prennent jamais la même tâche.
+
+- Vers la fin, seuls les types de tâches dont la durée attendue tient encore sont
+  démarrés : 90e centile des 30 dernières tentatives réelles du même type (au moins
+  5 tentatives d’une seconde ou plus ; sans historique, rien n’est supposé).
+- À la fin, une tâche encore en cours est arrêtée et son appel au modèle annulé :
+  la connexion est fermée, Ollama arrête aussitôt la génération. La tâche garde ce
+  qu’elle a validé (étapes de l’évaluation, résultats d’enrichissement) et reprend
+  au début d’une passe suivante, sans consommer de tentative. Rien n’est écrit
+  pour elle avant qu’elle soit réellement arrêtée : pas d’écriture tardive, pas de
+  double exécution. Son historique garde l’arrêt et la reprise.
+- Une tâche arrêtée est prise en premier au début d’une passe suivante, avec toute
+  la passe devant elle : elle n’est ni repoussée indéfiniment ni coupée à nouveau
+  faute de temps. Si elle dépasse pourtant une passe entière, l’arrêt compte comme
+  une tentative échouée : après sa dernière tentative, elle échoue visiblement
+  (« plus longue que la durée maximale d’une passe ») au lieu de boucler.
 
 ## Vérification
 
