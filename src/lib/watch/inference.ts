@@ -9,7 +9,8 @@ import type { InferenceStage } from "./stages";
  * Local inference only (Ollama, or a server exposing the OpenAI chat API, e.g. llama.cpp, LM Studio,
  * MLX on the Mac mini). There is no other provider and no fallback: an unreachable server makes the
  * tasks wait. The endpoint must resolve to loopback, a private network, Tailscale's CGNAT range, or
- * an IP address listed explicitly in XI_INFERENCE_ALLOW. Link-local (cloud metadata) is refused.
+ * an IP address listed explicitly in XI_INFERENCE_ALLOW; only such an address is ever connected to.
+ * Link-local (cloud metadata) and public addresses are refused.
  */
 /** Each error carries an `LLMErrorCode` (recorded in run histories); the class drives retries. */
 export class InferenceUnavailableError extends Error {
@@ -64,7 +65,8 @@ export function createLocalInference(config: InferenceConfig, { resolve }: { res
   const accept = (address: string) => isLocalAddress(address) || allowed.has(address);
   if (isIP(literal) && !accept(literal)) throw new InferenceConfigError("Serveur d’inférence refusé : adresse non locale et non autorisée explicitement.", "blocked");
   const endpoint = new URL(config.api === "ollama" ? "api/chat" : "v1/chat/completions", base).href;
-  const fetch = createSafeFetch({ allowAddress: accept, allowAnyPort: true, ...(resolve ? { resolve } : {}) });
+  // A dual-stack LAN host (private IPv4 + global IPv6) is reached on its accepted address only, pinned.
+  const fetch = createSafeFetch({ allowAddress: accept, allowAnyPort: true, mixed: "accepted-only", ...(resolve ? { resolve } : {}) });
 
   return {
     async complete({ model, system, prompt }) {
