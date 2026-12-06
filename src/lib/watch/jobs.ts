@@ -137,8 +137,11 @@ export function createJobQueue(db: Database.Database, now: () => number = Date.n
    * Claims the due job of the given kinds with the highest aged priority plus stage bonus (oldest first on ties).
    * Kinds whose concurrency limit is reached are skipped. BEGIN IMMEDIATE: one claimer at a time across processes.
    * Jobs cut by the end of an earlier pass (`full_pass`) are claimed only with `fullPass` (a claim made with a
-   * whole pass ahead), and then before any other: each pass gives at least one of them all its time, so a long
-   * job is never pushed back forever and never cut again for lack of time.
+   * whole pass ahead), so they are never cut again for lack of time. Their priority holds within their owner's
+   * turn, not across owners: the turn (fair key) is chosen among all due jobs as usual, and a key with a cut job
+   * spends its turn on it. A key with a cut job is not served by a claim without a whole pass, so it soon becomes
+   * the least recently served one and its cut job runs within as many passes as there are keys waiting: a long
+   * job is never pushed back forever, and it never starves the other agents either.
    */
   const claimTransaction = db.transaction((wanted: string[], leaseMs: number, limits: readonly ConcurrencyLimit[], fullPass: boolean) => {
     const at = now();
@@ -150,25 +153,31 @@ export function createJobQueue(db: Database.Database, now: () => number = Date.n
     type Due = Pick<Row, "id" | "kind" | "state" | "attempts" | "max_attempts" | "fair_key" | "owner" | "priority" | "created_at" | "full_pass"> & { rowid: number; manual_rank: number | null; override_priority: number | null };
     const due = db.prepare<unknown[], Due>(`SELECT j.id, j.kind, j.state, j.attempts, j.max_attempts, j.fair_key, j.owner, j.priority, j.created_at, j.full_pass, j.rowid AS rowid, o.manual_rank, o.priority AS override_priority FROM watch_job j
       LEFT JOIN watch_job_override o ON o.job_id = j.id AND o.owner = j.owner
-      WHERE j.kind IN (${placeholders}) AND o.held_at IS NULL AND (? = 1 OR j.full_pass = 0)
+      WHERE j.kind IN (${placeholders}) AND o.held_at IS NULL
       AND ((j.state = 'pending' AND j.run_after <= ?) OR (j.state = 'running' AND j.lease_until <= ?))`);
     for (;;) {
-      const rows = due.all(...kinds, fullPass ? 1 : 0, at, at);
+      const all = due.all(...kinds, at, at);
       // Exhausted expired leases can no longer run. Finalize all of them before choosing
       // the next slot, independently of priority or round-robin ordering.
-      const exhausted = rows.filter(row => row.state === "running" && row.attempts >= row.max_attempts);
+      const exhausted = all.filter(row => row.state === "running" && row.attempts >= row.max_attempts);
       if (exhausted.length) {
         const finish = db.prepare("UPDATE watch_job SET state = 'failed', lease_token = NULL, lease_until = NULL, last_error = ?, updated_at = ? WHERE id = ?");
         for (const row of exhausted) finish.run("Lease expired after the last attempt.", at, row.id);
         continue;
       }
-      const cut = rows.filter(row => row.full_pass === 1);
-      const candidates: Candidate[] = (cut.length ? cut : rows).map(row => ({ id: row.id, kind: row.kind, rowid: row.rowid, fairKey: row.fair_key ?? "legacy", owner: row.owner,
+      const keyOf = (row: Due) => row.fair_key ?? "legacy";
+      const waitingCut = new Set(all.filter(row => row.full_pass === 1).map(keyOf));
+      // Without a whole pass ahead, keys holding a cut job keep their turn for it.
+      const rows = fullPass ? all : all.filter(row => !waitingCut.has(keyOf(row)));
+      const candidates = (list: Due[]): Candidate[] => list.map(row => ({ id: row.id, kind: row.kind, rowid: row.rowid, fairKey: keyOf(row), owner: row.owner,
         priority: row.priority, createdAt: row.created_at,
         override: row.manual_rank !== null || row.override_priority !== null ? { rank: row.manual_rank, priority: row.override_priority } : null }));
       const served = new Map(db.prepare<[], { fair_key: string; last_served_at: number }>("SELECT fair_key, last_served_at FROM watch_fairness").all().map(row => [row.fair_key, row.last_served_at]));
-      const pick = nextJob(candidates, served, at);
-      if (!pick) return null;
+      const turn = nextJob(candidates(rows), served, at);
+      if (!turn) return null;
+      // The key whose turn it is spends it on its cut job, if it has one.
+      const cut = rows.filter(row => row.full_pass === 1 && keyOf(row) === turn.slot.fairKey);
+      const pick = cut.length ? nextJob(candidates(cut), served, at)! : turn;
       const row = rows.find(item => item.id === pick.job.id)!;
       const token = randomUUID();
       db.prepare("UPDATE watch_job SET state = 'running', attempts = attempts + 1, lease_token = ?, lease_until = ?, updated_at = ? WHERE id = ?")
@@ -218,7 +227,7 @@ export function createJobQueue(db: Database.Database, now: () => number = Date.n
   function fail(job: Job, error: unknown, { permanent = false, fullPass = false } = {}) {
     const at = now();
     const final = permanent || job.attempts >= job.maxAttempts;
-    return db.prepare(`UPDATE watch_job SET state = @state, run_after = @runAfter, last_error = @error, full_pass = max(full_pass, @fullPass), lease_token = NULL, lease_until = NULL, updated_at = @at ${held}`)
+    return db.prepare(`UPDATE watch_job SET state = @state, run_after = @runAfter, last_error = @error, full_pass = CASE WHEN @state = 'failed' THEN 0 ELSE max(full_pass, @fullPass) END, lease_token = NULL, lease_until = NULL, updated_at = @at ${held}`)
       .run({ id: job.id, token: job.leaseToken, state: final ? "failed" : "pending", runAfter: final ? job.runAfter : at + retryDelay(job.attempts), error: describe(error), fullPass: fullPass ? 1 : 0, at }).changes === 1;
   }
 

@@ -247,14 +247,15 @@ test("the priority of cut tasks does not starve other agents: each pass still se
   const enqueue = (kind: string, key: string, agentId: string) => s.queue.enqueue({ kind, key, payload: { agentId }, owner: "alice", runAfter: Date.now(), maxAttempts: 3 });
   for (let i = 0; i < 4; i++) enqueue("long", `long-${i}`, "agent-a");
   for (let i = 0; i < 4; i++) enqueue("quick", `quick-${i}`, "agent-b");
-  for (pass = 1; pass <= 8 && s.db.prepare("SELECT count(*) FROM watch_job WHERE state != 'done'").pluck().get() as number > 0; pass++) {
+  for (pass = 1; pass <= 12 && s.db.prepare("SELECT count(*) FROM watch_job WHERE state != 'done'").pluck().get() as number > 0; pass++) {
     await drainJobs({ queue: s.queue, handlers, control: s.control, passEnd: Date.now() + 250 });
   }
   const bPasses = served.filter(item => item.agent === "B").map(item => item.pass);
-  // Turns alternate between agents, and a cut task's claim counts as its agent's turn: A's long tasks, each
-  // needing more than a pass, delay B by one pass at most, however large A's backlog.
-  assert.equal(bPasses.length, 4);
-  assert.ok(bPasses[0] <= 2 && bPasses.every((at, i) => i === 0 || at - bPasses[i - 1] <= 2), `B served at passes ${bPasses}`);
+  // A cut task waits for its agent's turn: A, served in pass 1, does not take pass 2 from B, and its other tasks
+  // do not fill the rest of the pass while its cut task waits. However large A's backlog, B is not delayed.
+  assert.deepEqual(bPasses, [2, 2, 2, 2], `B served at passes ${bPasses}`);
+  const aCut = served.filter(item => item.agent === "A").map(item => item.pass);
+  assert.ok(aCut.every((at, i) => i === 0 || at - aCut[i - 1] <= 2), `A served at passes ${aCut}`);
   assert.equal(s.db.prepare("SELECT count(*) FROM watch_job WHERE state != 'done'").pluck().get(), 0, "A's long tasks all finish too");
   assert.equal(s.db.prepare("SELECT max(attempts) FROM watch_job").pluck().get(), 1, "no attempt lost to the cuts");
 });
@@ -273,6 +274,38 @@ test("among cut tasks of several agents, fairness still decides who goes first",
   assert.equal(s.queue.claim(["long"], 60_000)?.key, "a-1");
   assert.equal(s.queue.claim(["long"], 60_000)?.key, "b-1");
   assert.equal(s.queue.claim(["long"], 60_000)?.key, "a-2", "unflagged jobs once the cut ones are claimed");
+});
+
+test("a cut task is resumed in its agent's turn, without starving the other agents", () => {
+  const s = setup();
+  const enqueue = (key: string, agentId: string) => s.queue.enqueue({ kind: "long", key, payload: { agentId }, owner: "alice", runAfter: Date.now(), maxAttempts: 3 });
+  enqueue("b-1", "agent-b");
+  enqueue("b-2", "agent-b");
+  enqueue("a-1", "agent-a");
+  enqueue("a-2", "agent-a");
+  // Pass 1: B first (created first), then A, whose task is cut by the end of the pass.
+  const b1 = s.queue.claim(["long"], 60_000)!;
+  assert.equal(b1.key, "b-1");
+  assert.ok(s.queue.complete(b1));
+  const a1 = s.queue.claim(["long"], 60_000, [], { fullPass: false })!;
+  assert.equal(a1.key, "a-1");
+  assert.ok(s.queue.wait(a1, Date.now(), "cut", undefined, { fullPass: true }));
+  // Pass 2: A was served last, so B's turn comes first, even though A has a cut task.
+  assert.equal(s.queue.claim(["long"], 60_000)?.key, "b-2", "the cut task does not jump ahead of the other agents");
+  // Within a pass, A's other tasks wait: A keeps its next turn for its cut task.
+  assert.equal(s.queue.claim(["long"], 60_000, [], { fullPass: false }), null);
+  // Pass 3: A's turn, spent on its cut task with the whole pass, before its other task.
+  assert.equal(s.queue.claim(["long"], 60_000)?.key, "a-1");
+  assert.equal(s.queue.claim(["long"], 60_000, [], { fullPass: false })?.key, "a-2");
+});
+
+test("a task that fails for good no longer waits for a whole pass", () => {
+  const s = setup();
+  s.queue.enqueue({ kind: "long", key: "k", payload: { agentId: "agent-a" }, owner: "alice", runAfter: Date.now(), maxAttempts: 1 });
+  const job = s.queue.claim(["long"], 60_000)!;
+  assert.ok(s.queue.fail(job, new Error("too long"), { fullPass: true }));
+  const row = s.queue.get("k")!;
+  assert.deepEqual([row.state, row.fullPass], ["failed", false]);
 });
 
 test("a stop request for the worker process stops running tasks without consuming an attempt, even with the whole pass", async t => {

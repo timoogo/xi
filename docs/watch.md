@@ -837,14 +837,18 @@ passes concurrentes ne prennent jamais la même tâche.
   au début d’une passe suivante, sans consommer de tentative. Rien n’est écrit
   pour elle avant qu’elle soit réellement arrêtée : pas d’écriture tardive, pas de
   double exécution. Son historique garde l’arrêt et la reprise.
-- Une tâche arrêtée est prise en premier au début d’une passe suivante, avec toute
-  la passe devant elle : elle n’est ni repoussée indéfiniment ni coupée à nouveau
-  faute de temps. Si elle dépasse pourtant une passe entière, l’arrêt compte comme
-  une tentative échouée : après sa dernière tentative, elle échoue visiblement
-  (« plus longue que la durée maximale d’une passe ») au lieu de boucler.
-- Une tâche reprise est prise selon le tour de son ΞAgent, comme les autres : la
-  prise compte comme un tour de cet agent, et les tours alternent entre agents.
-  Les tâches longues d’un agent retardent les autres d’une passe au plus.
+- Une tâche arrêtée reprend au début d’une passe suivante, avec toute la passe
+  devant elle : elle n’est pas coupée à nouveau faute de temps. Si elle dépasse
+  pourtant une passe entière, l’arrêt compte comme une tentative échouée : après
+  sa dernière tentative, elle échoue visiblement (« plus longue que la durée
+  maximale d’une passe ») au lieu de boucler.
+- Sa priorité vaut dans le tour de son ΞAgent, pas devant les autres agents : le
+  tour est choisi comme d’habitude (l’agent servi le moins récemment), et un agent
+  qui a une tâche arrêtée consacre son tour à celle-ci. En attendant, ses autres
+  tâches ne sont pas prises en cours de passe ; il devient donc vite l’agent servi
+  le moins récemment, et sa tâche reprend au plus tard après un tour de chaque
+  autre agent en attente. Une tâche longue ou récalcitrante n’occupe ainsi que
+  les tours de son propre agent.
 - Durées distinctes : `XI_WATCH_PASS_SECONDS` borne l’exécution des tâches.
   L’arrêt des tâches encore en cours s’y ajoute (annulation immédiate des appels
   au modèle, au plus 15 s d’attente), puis le nettoyage de fin de passe. Le
