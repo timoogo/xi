@@ -219,6 +219,52 @@ export function finishRun(db: Database.Database, id: string, status: Exclude<Run
   closeOpenSteps(db, id, status, now);
 }
 
+/** Why an attempt still marked running is not running any more (logged on the attempt). */
+const ORPHAN_REASONS = {
+  absent: "Tâche introuvable (purgée ou supprimée) : tentative close comme interrompue.",
+  finished: "La tâche est terminée sans que cette tentative ait été close : tentative close comme interrompue.",
+  superseded: "Une tentative plus récente de la même tâche a démarré : tentative close comme interrompue.",
+  requeued: "La tâche est de nouveau en attente : tentative close comme interrompue.",
+  expired: "Bail expiré sans clôture de la tentative (processus arrêté ou bloqué) : tentative close comme interrompue.",
+} as const;
+
+/**
+ * Closes the attempts still marked `running` whose job no longer runs them: job absent, finished
+ * (done, failed, cancelled), re-queued, taken over by a later attempt, or still running on an
+ * expired lease. Such rows only come from paths that could not close them (crash, write contention,
+ * expiry at the last attempt, purge); they would show as running forever and are never purged.
+ * Nothing is deleted: the row becomes `interrupted` with the reason in its logs, its open steps are
+ * closed, and its existing result and error are kept. The attempt actually running (job running,
+ * same attempt, valid lease) is never touched, whichever process runs it. Idempotent.
+ */
+export function reconcileRuns(db: Database.Database, now: number) {
+  migrateOrchestrator(db);
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_job'").get()) return 0;
+  const select = db.prepare<[number], { id: string; reason: keyof typeof ORPHAN_REASONS }>(`
+    SELECT r.id, CASE
+      WHEN j.id IS NULL THEN 'absent'
+      WHEN j.state NOT IN ('pending', 'running') THEN 'finished'
+      WHEN j.attempts > r.attempt THEN 'superseded'
+      WHEN j.state = 'pending' THEN 'requeued'
+      ELSE 'expired' END AS reason
+    FROM xiagent_run r LEFT JOIN watch_job j ON j.id = r.job_id
+    WHERE r.status = 'running' AND r.job_id IS NOT NULL
+      AND (j.id IS NULL OR j.state != 'running' OR j.attempts > r.attempt OR coalesce(j.lease_until, 0) <= ?)`);
+  // Read and written in one immediate transaction: a lease renewed meanwhile is seen as such.
+  const close = db.transaction(() => {
+    const orphans = select.all(now);
+    let closed = 0;
+    for (const orphan of orphans) {
+      // Guarded on the status: an attempt that finished meanwhile keeps its own outcome.
+      const changed = db.prepare("UPDATE xiagent_run SET status = 'interrupted', finished_at = ?, logs = json_insert(logs, '$[#]', json(?)) WHERE id = ? AND status = 'running'")
+        .run(now, JSON.stringify({ at: now, level: "warn", message: ORPHAN_REASONS[orphan.reason] }), orphan.id).changes;
+      if (changed) { closeOpenSteps(db, orphan.id, "interrupted", now); closed++; }
+    }
+    return closed;
+  });
+  return close.immediate();
+}
+
 /** The owner's runs, optionally of one agent (owner-level collection runs included). Owner-scoped: never another user's. */
 export function listRuns(db: Database.Database, owner: string, { agentId, limit = 50, before }: { agentId?: string; limit?: number; before?: number } = {}) {
   migrateOrchestrator(db);
