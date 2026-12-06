@@ -2,7 +2,7 @@ import { BlockList, isIP } from "node:net";
 import { z } from "zod";
 import type { LLMErrorCode } from "../llm/types";
 import { reportRejectedOutput } from "./events";
-import { createSafeFetch, FetchError } from "./net";
+import { createSafeFetch, FetchError, TaskAbortedError } from "./net";
 import type { InferenceStage } from "./stages";
 
 /**
@@ -27,7 +27,8 @@ export class InferenceOutputError extends Error {
 }
 
 /** `stage`: the editorial step asking, for logs and its generation budget (stages.ts). */
-export type ChatRequest = { model: string; system: string; prompt: string; stage?: InferenceStage };
+/** `signal`: set by the worker for the running task (events.ts `observeBinding`); aborting it cancels the call. */
+export type ChatRequest = { model: string; system: string; prompt: string; stage?: InferenceStage; signal?: AbortSignal };
 /** Seam for tests: a deterministic fake implements the same contract. */
 export type Inference = { complete(request: ChatRequest): Promise<string> };
 
@@ -69,7 +70,7 @@ export function createLocalInference(config: InferenceConfig, { resolve }: { res
   const fetch = createSafeFetch({ allowAddress: accept, allowAnyPort: true, mixed: "accepted-only", ...(resolve ? { resolve } : {}) });
 
   return {
-    async complete({ model, system, prompt }) {
+    async complete({ model, system, prompt, signal }) {
       const messages = [{ role: "system", content: system }, { role: "user", content: prompt }];
       // Deterministic decoding: same input, same output, so a resumed task does not drift.
       const body = config.api === "ollama"
@@ -77,8 +78,9 @@ export function createLocalInference(config: InferenceConfig, { resolve }: { res
         : { model, messages, stream: false, temperature: 0, seed: 0, response_format: { type: "json_object" } };
       let response;
       try {
-        response = await fetch(endpoint, { method: "POST", body: JSON.stringify(body), headers: { "Content-Type": "application/json", Accept: "application/json" }, timeoutMs: config.timeoutMs, maxBytes: 1_000_000, maxRedirects: 0 });
+        response = await fetch(endpoint, { method: "POST", body: JSON.stringify(body), headers: { "Content-Type": "application/json", Accept: "application/json" }, timeoutMs: config.timeoutMs, maxBytes: 1_000_000, maxRedirects: 0, signal });
       } catch (error) {
+        if (error instanceof TaskAbortedError) throw error;
         if (error instanceof FetchError && (error.code === "blocked-address" || error.code === "blocked-url" || error.code === "redirect")) throw new InferenceConfigError("Serveur d’inférence refusé : il doit rester local.", "blocked");
         const timeout = error instanceof FetchError && error.code === "timeout";
         throw new InferenceUnavailableError(timeout ? "Délai d’inférence dépassé." : "Serveur d’inférence injoignable.", null, timeout ? "timeout" : "unreachable");

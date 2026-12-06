@@ -15,7 +15,7 @@ export function bindInference({ type, baseUrl, policy, options, fetch }: { type:
     case "ollama": {
       const client = createOllamaClient({ baseUrl, policy, fetch });
       // Each editorial step gets at least the budget its JSON answer needs (stages.ts).
-      return { complete: ({ model, system, prompt, stage }) => client.chat({ model, system, prompt, options: { ...options, maxTokens: generationLimit(options.maxTokens, stage) }, json: true }) };
+      return { complete: ({ model, system, prompt, stage, signal }) => client.chat({ model, system, prompt, options: { ...options, maxTokens: generationLimit(options.maxTokens, stage) }, json: true, signal }) };
     }
   }
 }

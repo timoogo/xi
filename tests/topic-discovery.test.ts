@@ -118,7 +118,7 @@ test("pipeline: idempotent jobs, inferred associations, justified relations only
   const store = discovery();
   assert.equal(await store.plan(queue), 1, "public content only");
   assert.equal(await store.plan(queue), 0, "idempotent planning");
-  assert.deepEqual(await drain(store.handler), { done: 1, waiting: 0, retried: 0, failed: 0, lost: 0, interrupted: 0, deferred: 0 });
+  assert.deepEqual(await drain(store.handler), { done: 1, waiting: 0, retried: 0, failed: 0, lost: 0, interrupted: 0, deferred: 0, unsettled: 0, stopMs: 0 });
   assert.equal(calls(), 1);
 
   const record = (await store.read(id))!;

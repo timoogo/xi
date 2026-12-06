@@ -3,6 +3,7 @@ import { stepInference } from "./steps";
 import { createHash } from "node:crypto";
 import type { Job } from "./jobs";
 import type { LLMBinding } from "./llm-binding";
+import { TaskAbortedError } from "./net";
 import { generationLimit, INFERENCE_STAGES, type InferenceStage } from "./stages";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
@@ -28,7 +29,7 @@ const numeric = ["durationMs", "timeoutMs", "maxTokens", "attempt", "pending", "
 const statuses = new Set(["done", "waiting", "retried", "failed", "lost", "interrupted", "deferred", "success", "timeout", "error", "accepted", "rejected", "held", "merged", "drafted", "published", "abandoned", "skipped", "selected"]);
 const stages = new Set<string>(INFERENCE_STAGES);
 const errorKinds = new Set(["timeout", "network", "truncated", "invalid-json", "schema", "invalid-response", "server", "config", "other"]);
-const errorTypes = new Set(["InferenceUnavailableError", "InferenceConfigError", "InferenceOutputError", "FetchError", "Error", "TypeError", "RangeError", "SyntaxError", "AbortError"]);
+const errorTypes = new Set(["InferenceUnavailableError", "InferenceConfigError", "InferenceOutputError", "FetchError", "Error", "TypeError", "RangeError", "SyntaxError", "AbortError", "TaskAbortedError"]);
 const kinds = new Set(["collect-source", "discover-sources", "evaluate-story", "draft-candidate", "publication-window", "weekly-review", "publish-alert", "editorial-diffusion"]);
 
 /** One JSON line per event on stderr: immediately visible in a terminal and journalctl. */
@@ -60,16 +61,32 @@ export function createWatchLogger(level = process.env.XI_WATCH_LOG_LEVEL, write:
 export function emit(observer: WatchObserver | undefined, event: WatchEvent) {
   try { observer?.(event); } catch { /* Observability is best effort. */ }
 }
-type Scope = { observer?: WatchObserver; context: Pick<WatchEvent, "jobId" | "kind" | "agentId" | "sourceId" | "storyId">; closed: boolean; cleanups: Set<() => void> };
+/** `signal`: aborted when the worker stops the task; inference calls made inside it are cancelled. */
+type Scope = { observer?: WatchObserver; context: Pick<WatchEvent, "jobId" | "kind" | "agentId" | "sourceId" | "storyId">; closed: boolean; cleanups: Set<() => void>; signal?: AbortSignal };
 const scopes = new AsyncLocalStorage<Scope>();
-export function taskScope(job: Job, observer?: WatchObserver) {
+export function taskScope(job: Job, observer?: WatchObserver, signal?: AbortSignal) {
   const payload = job.payload as { agentId?: string; sourceId?: string; storyId?: string } | null;
-  const scope: Scope = { observer, context: { jobId: job.id, kind: job.kind, agentId: payload?.agentId, sourceId: payload?.sourceId, storyId: payload?.storyId }, closed: false, cleanups: new Set() };
+  const scope: Scope = { observer, context: { jobId: job.id, kind: job.kind, agentId: payload?.agentId, sourceId: payload?.sourceId, storyId: payload?.storyId }, closed: false, cleanups: new Set(), signal };
   return {
     run: <T>(work: () => T) => scopes.run(scope, work),
     emit: (event: WatchEvent) => { if (!scope.closed) emit(observer, { ...scope.context, ...event }); },
     close: () => { for (const cleanup of scope.cleanups) cleanup(); scope.closed = true; },
   };
+}
+/** Signal of the running worker task, aborted when the worker stops it; undefined outside a task. */
+export function taskSignal(): AbortSignal | undefined {
+  const scope = scopes.getStore();
+  return scope && !scope.closed ? scope.signal : undefined;
+}
+/** Waits `ms`, or rejects with TaskAbortedError as soon as the running task is stopped. */
+export function taskSleep(ms: number): Promise<void> {
+  const signal = taskSignal();
+  if (signal?.aborted) return Promise.reject(new TaskAbortedError());
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", stop); resolve(); }, ms);
+    const stop = () => { clearTimeout(timer); reject(new TaskAbortedError()); };
+    signal?.addEventListener("abort", stop, { once: true });
+  });
 }
 export function editorialDecision(status: string, agentId?: string, storyId?: string) {
   const scope = scopes.getStore();
@@ -114,13 +131,14 @@ export function reportRejectedOutput({ stage, errorKind, errorCode, attempt, iss
 /** Observe the real client timeout; do not introduce a second deadline or alter retries. */
 export function observeBinding(binding: LLMBinding): LLMBinding {
   if (!binding.ok) return binding;
-  return { ...binding, inference: { async complete(request) {
+  return { ...binding, inference: { async complete(given) {
     const scope = scopes.getStore();
+    const request = given.signal || !scope?.signal ? given : { ...given, signal: scope.signal };
     if (!scope?.observer || scope.closed) {
       // No observer: the step still learns its model and duration.
       const started = performance.now();
       try { const result = await binding.inference.complete(request); stepInference(binding.resolved.model, request.stage, performance.now() - started, "success"); return result; }
-      catch (error) { stepInference(binding.resolved.model, request.stage, performance.now() - started, diagnoseError(error).errorKind === "timeout" ? "timeout" : "error"); throw error; }
+      catch (error) { stepInference(binding.resolved.model, request.stage, performance.now() - started, error instanceof TaskAbortedError ? "interrupted" : diagnoseError(error).errorKind === "timeout" ? "timeout" : "error"); throw error; }
     }
     const started = performance.now();
     const context = { ...scope.context, model: binding.resolved.model, timeoutMs: binding.resolved.options.timeoutMs, stage: request.stage, maxTokens: generationLimit(binding.resolved.options.maxTokens, request.stage) };
@@ -140,7 +158,7 @@ export function observeBinding(binding: LLMBinding): LLMBinding {
     timer.unref();
     scope.cleanups.add(interrupt);
     try { const result = await binding.inference.complete(request); finish("success"); return result; }
-    catch (error) { const diagnosis = diagnoseError(error); finish(diagnosis.errorKind === "timeout" ? "timeout" : "error", diagnosis); throw error; }
+    catch (error) { if (error instanceof TaskAbortedError) { finish("interrupted"); throw error; } const diagnosis = diagnoseError(error); finish(diagnosis.errorKind === "timeout" ? "timeout" : "error", diagnosis); throw error; }
     finally { clearInterval(timer); scope.cleanups.delete(interrupt); }
   } } };
 }

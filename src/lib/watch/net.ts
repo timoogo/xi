@@ -29,8 +29,18 @@ export function isPublicAddress(address: string) {
   return family !== 0 && !blocked.check(address, family === 4 ? "ipv4" : "ipv6");
 }
 
+/**
+ * The task that made the request was stopped (end of its time slot, pause, end of the worker pass)
+ * and the request was cancelled with it. Not a network failure: never retried as one, never
+ * reported as an unavailable server.
+ */
+export class TaskAbortedError extends Error {
+  constructor() { super("Tâche interrompue : requête annulée."); this.name = "TaskAbortedError"; }
+}
+
 export type FetchResponse = { status: number; url: string; headers: Record<string, string>; body: Buffer };
-export type FetchOptions = { method?: "GET" | "POST"; body?: string; headers?: Record<string, string>; maxBytes?: number; timeoutMs?: number; maxRedirects?: number; beforeRequest?: (url: URL) => Promise<void>; onChunk?: (chunk: Buffer) => void };
+/** `signal`: aborting it destroys the connection at once (the remote server sees the client leave). */
+export type FetchOptions = { method?: "GET" | "POST"; body?: string; headers?: Record<string, string>; maxBytes?: number; timeoutMs?: number; maxRedirects?: number; beforeRequest?: (url: URL) => Promise<void>; onChunk?: (chunk: Buffer) => void; signal?: AbortSignal };
 export type Fetcher = (url: string, options?: FetchOptions) => Promise<FetchResponse>;
 type Resolver = (host: string) => Promise<{ address: string; family: number }[]>;
 
@@ -81,7 +91,8 @@ export function createSafeFetch({ allowAddress = isPublicAddress, allowAnyPort =
     return url;
   }
 
-  async function once(url: URL, headers: Record<string, string>, maxBytes: number, deadline: number, method: "GET" | "POST", body?: string): Promise<FetchResponse> {
+  async function once(url: URL, headers: Record<string, string>, maxBytes: number, deadline: number, method: "GET" | "POST", body?: string, signal?: AbortSignal): Promise<FetchResponse> {
+    if (signal?.aborted) throw new TaskAbortedError();
     const hostname = url.hostname.replace(/^\[|\]$/g, "");
     const addresses = isIP(hostname) ? [{ address: hostname, family: isIP(hostname) }] : await resolve(hostname).catch(() => { throw new FetchError("network", "Nom de domaine introuvable."); });
     const lookup = pinnedLookup(pinAddress(addresses, allowAddress, mixed));
@@ -93,7 +104,8 @@ export function createSafeFetch({ allowAddress = isPublicAddress, allowAnyPort =
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (error) rejectPromise(error instanceof FetchError ? error : new FetchError("network", "Erreur réseau."));
+        signal?.removeEventListener("abort", abort);
+        if (error) rejectPromise(error instanceof FetchError || error instanceof TaskAbortedError ? error : new FetchError("network", "Erreur réseau."));
         else resolvePromise(value!);
       };
       const client = url.protocol === "https:" ? https : http;
@@ -121,17 +133,19 @@ export function createSafeFetch({ allowAddress = isPublicAddress, allowAnyPort =
         response.on("error", () => finish(new FetchError("network", "Connexion interrompue.")));
       });
       const timer = setTimeout(() => { request.destroy(); finish(new FetchError("timeout", "Délai dépassé.")); }, remaining);
+      const abort = () => { request.destroy(); finish(new TaskAbortedError()); };
+      signal?.addEventListener("abort", abort, { once: true });
       request.on("error", error => finish(error));
       request.end(body);
     });
   }
 
-  return async function safeFetch(input, { method = "GET", body, headers = {}, maxBytes = 2_000_000, timeoutMs = 15_000, maxRedirects = 3, beforeRequest } = {}) {
+  return async function safeFetch(input, { method = "GET", body, headers = {}, maxBytes = 2_000_000, timeoutMs = 15_000, maxRedirects = 3, beforeRequest, signal } = {}) {
     const deadline = Date.now() + timeoutMs;
     let url = target(input);
     for (let hop = 0; ; hop++) {
       await beforeRequest?.(url);
-      const response = await once(url, headers, maxBytes, deadline, method, body);
+      const response = await once(url, headers, maxBytes, deadline, method, body, signal);
       const location = response.headers.location;
       if (!REDIRECTS.has(response.status) || !location) return response;
       if (hop >= maxRedirects) throw new FetchError("redirect", "Trop de redirections.");

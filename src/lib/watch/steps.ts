@@ -121,7 +121,7 @@ export async function step<T>(key: string, label: string, work: () => T | Promis
   } catch (error) {
     // An unavailable model or an interruption postpones the task without failing it (worker.ts).
     const name = (error as { name?: unknown } | null)?.name;
-    finish(recorder, key, name === "InferenceUnavailableError" || name === "InferenceConfigError" ? "waiting" : name === "Interrupted" ? "interrupted" : "failed", stepFailure(error), undefined);
+    finish(recorder, key, name === "InferenceUnavailableError" || name === "InferenceConfigError" ? "waiting" : name === "Interrupted" || name === "TaskAbortedError" ? "interrupted" : "failed", stepFailure(error), undefined);
     throw error;
   }
 }
@@ -166,6 +166,15 @@ export function closeOpenSteps(db: Database.Database, runId: string, status: str
 }
 
 /** A new use of an attempt id (startRun replaces the row): its old steps go with it. */
+/**
+ * Whether the attempt validated an inference step (a model answer kept) since `since`: real progress,
+ * which its next run will not redo (handlers persist what a step validated).
+ */
+export function inferenceProgress(db: Database.Database, runId: string, since: number) {
+  migrateRunSteps(db);
+  return !!db.prepare("SELECT 1 FROM xiagent_run_step WHERE run_id = ? AND state = 'done' AND model IS NOT NULL AND finished_at >= ? LIMIT 1").get(runId, since);
+}
+
 export function resetSteps(db: Database.Database, runId: string) {
   migrateRunSteps(db);
   db.prepare("DELETE FROM xiagent_run_step WHERE run_id = ?").run(runId);

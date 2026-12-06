@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { InferenceConfigError, InferenceOutputError, InferenceUnavailableError } from "../watch/inference";
-import { FetchError, type Fetcher, type FetchResponse } from "../watch/net";
+import { FetchError, TaskAbortedError, type Fetcher, type FetchResponse } from "../watch/net";
 import { createProviderFetch, InterruptedFetchError, validateBaseUrl, type DestinationPolicy } from "./network";
 import type { ModelInfo, ResolvedInferenceOptions } from "./types";
 
@@ -13,7 +13,7 @@ import type { ModelInfo, ResolvedInferenceOptions } from "./types";
 export type OllamaClient = {
   version(opts?: { timeoutMs?: number }): Promise<{ version: string | null; latencyMs: number }>;
   models(opts?: { timeoutMs?: number }): Promise<ModelInfo[]>;
-  chat(req: { model: string; system: string; prompt: string; options: ResolvedInferenceOptions; json: boolean }): Promise<string>;
+  chat(req: { model: string; system: string; prompt: string; options: ResolvedInferenceOptions; json: boolean; signal?: AbortSignal }): Promise<string>;
 };
 
 const VERSION_TIMEOUT_MS = 5_000;
@@ -48,6 +48,8 @@ const MISSING = /model .*not found|not found, try pulling|no such model|pull the
 
 /** The transport error is kept as `cause`: its system code (ECONNRESET…) is what diagnoses a failure. */
 function fromFetch(error: unknown): never {
+  // A cancelled task is not an Ollama problem: it goes up as it is.
+  if (error instanceof TaskAbortedError) throw error;
   const caused = <T extends Error>(wrapped: T) => Object.assign(wrapped, { cause: error });
   if (error instanceof InterruptedFetchError) throw caused(new InferenceUnavailableError("Connexion à Ollama interrompue pendant la réponse.", null, "interrupted"));
   if (error instanceof FetchError) {
@@ -99,10 +101,10 @@ export function createOllamaClient({ baseUrl, policy, fetch }: { baseUrl: string
   const base = validateBaseUrl(baseUrl, policy);
   const request = fetch ?? createProviderFetch(policy);
   const endpoint = (path: string) => new URL(path, base).href;
-  async function call(path: string, init: { method: "GET" | "POST"; body?: string; timeoutMs: number; maxBytes: number; model?: string }) {
+  async function call(path: string, init: { method: "GET" | "POST"; body?: string; timeoutMs: number; maxBytes: number; model?: string; signal?: AbortSignal }) {
     let response: FetchResponse;
     try {
-      response = await request(endpoint(path), { method: init.method, body: init.body, headers: { Accept: "application/json", ...(init.body ? { "Content-Type": "application/json" } : {}) }, timeoutMs: init.timeoutMs, maxBytes: init.maxBytes, maxRedirects: 0 });
+      response = await request(endpoint(path), { method: init.method, body: init.body, headers: { Accept: "application/json", ...(init.body ? { "Content-Type": "application/json" } : {}) }, timeoutMs: init.timeoutMs, maxBytes: init.maxBytes, maxRedirects: 0, signal: init.signal });
     } catch (error) { fromFetch(error); }
     if (response.status !== 200) fromStatus(response, init.model ?? null);
     return json(response);
@@ -122,7 +124,7 @@ export function createOllamaClient({ baseUrl, policy, fetch }: { baseUrl: string
       const unique = models.filter((model, index) => models.findIndex(other => other.name === model.name) === index);
       return unique.sort((a, b) => a.name.localeCompare(b.name)).slice(0, MAX_MODELS);
     },
-    async chat({ model, system, prompt, options, json: structured }) {
+    async chat({ model, system, prompt, options, json: structured, signal }) {
       // Deterministic decoding (seed 0): the same input gives the same output, so a resumed task does not drift.
       const body = {
         model, stream: false,
@@ -133,7 +135,7 @@ export function createOllamaClient({ baseUrl, policy, fetch }: { baseUrl: string
         think: false,
         options: { temperature: options.temperature, num_predict: options.maxTokens, seed: 0, ...(options.contextSize ? { num_ctx: options.contextSize } : {}) },
       };
-      const parsed = chatReply.safeParse(await call("api/chat", { method: "POST", body: JSON.stringify(body), timeoutMs: options.timeoutMs, maxBytes: 1_000_000, model }));
+      const parsed = chatReply.safeParse(await call("api/chat", { method: "POST", body: JSON.stringify(body), timeoutMs: options.timeoutMs, maxBytes: 1_000_000, model, signal }));
       if (!parsed.success) throw new InferenceOutputError("Format de réponse d’Ollama inattendu.", "invalid-response");
       const { message, done, done_reason: reason } = parsed.data;
       const unfinished = done === false || reason === "length";

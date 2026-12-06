@@ -825,8 +825,44 @@ RandomizedDelaySec=60
 WantedBy=timers.target
 ```
 
-Une passe s’arrête de prendre des tâches après 8 minutes ; les baux couvrent une
-passe plus longue et deux passes concurrentes ne prennent jamais la même tâche.
+Une passe dure au plus `XI_WATCH_PASS_SECONDS` (8 minutes par défaut) ; deux
+passes concurrentes ne prennent jamais la même tâche.
+
+- Vers la fin, seuls les types de tâches dont la durée attendue tient encore sont
+  démarrés : 90e centile des 30 dernières tentatives réelles du même type (au moins
+  5 tentatives d’une seconde ou plus ; sans historique, rien n’est supposé).
+- À la fin, une tâche encore en cours est arrêtée et son appel au modèle annulé :
+  la connexion est fermée, Ollama arrête aussitôt la génération. La tâche garde ce
+  qu’elle a validé (étapes de l’évaluation, résultats d’enrichissement) et reprend
+  au début d’une passe suivante, sans consommer de tentative. Rien n’est écrit
+  pour elle avant qu’elle soit réellement arrêtée : pas d’écriture tardive, pas de
+  double exécution. Son historique garde l’arrêt et la reprise.
+- Une tâche arrêtée reprend au début d’une passe suivante, avec toute la passe
+  devant elle : elle n’est pas coupée à nouveau faute de temps. Si elle dépasse
+  pourtant une passe entière, l’arrêt compte comme une tentative échouée : après
+  sa dernière tentative, elle échoue visiblement (« plus longue que la durée
+  maximale d’une passe ») au lieu de boucler.
+- Sa priorité vaut dans le tour de son ΞAgent, pas devant les autres agents : le
+  tour est choisi comme d’habitude (l’agent servi le moins récemment), et un agent
+  qui a une tâche arrêtée consacre son tour à celle-ci. En attendant, ses autres
+  tâches ne sont pas prises en cours de passe ; il devient donc vite l’agent servi
+  le moins récemment, et sa tâche reprend au plus tard après un tour de chaque
+  autre agent en attente. Une tâche longue ou récalcitrante n’occupe ainsi que
+  les tours de son propre agent.
+- Durées distinctes : `XI_WATCH_PASS_SECONDS` borne l’exécution des tâches.
+  L’arrêt des tâches encore en cours s’y ajoute (annulation immédiate des appels
+  au modèle, au plus 15 s d’attente), puis le nettoyage de fin de passe. Le
+  résumé de chaque passe donne `timing` : `planMs`, `drainMs` (dont `stopMs`) et
+  `cleanupMs`. L’intervalle du minuteur doit couvrir le tout (480 s + 15 s + le
+  nettoyage, sous les 10 minutes par défaut).
+- Une tâche encore active 15 s après la demande d’arrêt (`unsettled`) n’est pas
+  rendue à la file : elle reste sous bail jusqu’à son expiration, et la fin du
+  processus l’arrête.
+- Un arrêt du processus (`systemctl stop`, SIGTERM, Ctrl-C) arrête les tâches de
+  la même façon, sans consommer de tentative ; un second signal quitte aussitôt.
+  Après un arrêt brutal (SIGKILL, coupure de courant), la tâche est reprise à
+  l’expiration de son bail (5 min) par une nouvelle tentative, à partir de ses
+  étapes validées ; la tentative coupée est marquée « interrompue ».
 
 ## Vérification
 

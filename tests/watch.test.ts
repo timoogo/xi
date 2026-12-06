@@ -207,11 +207,11 @@ test("drain: handler outcomes, lease renewal while running, unknown kinds left a
       return { status: "done" };
     },
   } });
-  assert.deepEqual(summary, { done: 2, waiting: 1, retried: 1, failed: 0, lost: 0, interrupted: 0, deferred: 0 });
+  assert.deepEqual(summary, { done: 2, waiting: 1, retried: 1, failed: 0, lost: 0, interrupted: 0, deferred: 0, unsettled: 0, stopMs: 0 });
   assert.deepEqual(queue.get("ok")!.result, 42);
   assert.equal(queue.get("wait")!.attempts, 0);
   assert.equal(queue.get("nobody")!.state, "pending");
-  assert.deepEqual(await drainJobs({ queue, handlers: {} }), { done: 0, waiting: 0, retried: 0, failed: 0, lost: 0, interrupted: 0, deferred: 0 });
+  assert.deepEqual(await drainJobs({ queue, handlers: {} }), { done: 0, waiting: 0, retried: 0, failed: 0, lost: 0, interrupted: 0, deferred: 0, unsettled: 0, stopMs: 0 });
 });
 
 test("watch policy: owner-only, revisioned, preserved by the configuration form, invalid fails closed", async t => {
@@ -266,8 +266,13 @@ test("tick: plans windows, runs due jobs with the gate, pause and missed windows
   let clock = at("2026-01-15T12:00:00Z");
   const now = () => clock;
   let autoPublish = false;
-  const run = () => tick({ db, accounts, now, handlers: windowHandlers({ db, accounts, sources, publications, settings: { autoPublish, allowPublic: false }, now: () => clock.getTime() }) });
-  const noJobs = { done: 0, waiting: 0, retried: 0, failed: 0, lost: 0, interrupted: 0, deferred: 0, resumed: 0, caughtUp: 0, purged: 0, purgedEnrichment: 0, purgedItems: 0, purgedRuns: 0, reconciledRuns: 0 };
+  // Timings vary from run to run: checked for shape only.
+  const run = async () => {
+    const { timing, ...summary } = await tick({ db, accounts, now, handlers: windowHandlers({ db, accounts, sources, publications, settings: { autoPublish, allowPublic: false }, now: () => clock.getTime() }) });
+    assert.deepEqual(Object.keys(timing), ["planMs", "drainMs", "stopMs", "cleanupMs"]);
+    return summary;
+  };
+  const noJobs = { done: 0, waiting: 0, retried: 0, failed: 0, lost: 0, interrupted: 0, deferred: 0, unsettled: 0, resumed: 0, caughtUp: 0, purged: 0, purgedEnrichment: 0, purgedItems: 0, purgedRuns: 0, reconciledRuns: 0 };
   assert.deepEqual(await run(), { planned: 0, ...noJobs, queue: {} }, "disabled by default");
   const saved = await accounts.setWatchPolicy("alice", agentId, { revision: null, policy: enabled });
   assert.deepEqual(await run(), { planned: 1, ...noJobs, queue: { pending: 1 } });

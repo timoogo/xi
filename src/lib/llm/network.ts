@@ -3,7 +3,7 @@ import http from "node:http";
 import https from "node:https";
 import { isIP } from "node:net";
 import { InferenceConfigError, isLocalAddress } from "../watch/inference";
-import { FetchError, pinAddress, pinnedLookup, USER_AGENT, type Fetcher, type FetchResponse } from "../watch/net";
+import { FetchError, pinAddress, pinnedLookup, TaskAbortedError, USER_AGENT, type Fetcher, type FetchResponse } from "../watch/net";
 
 /**
  * Destination policy of LLM providers (server side only). Provider URLs are configured by owners,
@@ -60,7 +60,8 @@ const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 const MAX_ERROR_BYTES = 16_000;
 
 export function createProviderFetch(policy: DestinationPolicy, { resolve = (host: string) => dnsLookup(host, { all: true, verbatim: true }) }: { resolve?: (host: string) => Promise<{ address: string; family: number }[]> } = {}): Fetcher {
-  return async function providerFetch(input, { method = "GET", body, headers = {}, maxBytes = 1_000_000, timeoutMs = 15_000, onChunk } = {}) {
+  return async function providerFetch(input, { method = "GET", body, headers = {}, maxBytes = 1_000_000, timeoutMs = 15_000, onChunk, signal } = {}) {
+    if (signal?.aborted) throw new TaskAbortedError();
     let url: URL;
     try { url = new URL(input); } catch { throw new FetchError("blocked-url", "URL invalide."); }
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new FetchError("blocked-url", "URL non autorisée.");
@@ -78,8 +79,9 @@ export function createProviderFetch(policy: DestinationPolicy, { resolve = (host
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
         // The socket error (ECONNRESET, ECONNREFUSED…) stays available as `cause` for diagnosis.
-        if (error) rejectPromise(error instanceof FetchError ? error : Object.assign(new FetchError("network", "Connexion refusée."), { cause: error }));
+        if (error) rejectPromise(error instanceof FetchError || error instanceof TaskAbortedError ? error : Object.assign(new FetchError("network", "Connexion refusée."), { cause: error }));
         else resolvePromise(value!);
       };
       const client = url.protocol === "https:" ? https : http;
@@ -106,6 +108,9 @@ export function createProviderFetch(policy: DestinationPolicy, { resolve = (host
         response.on("close", () => { if (!ended) finish(new InterruptedFetchError()); });
       });
       const timer = setTimeout(() => { request.destroy(); finish(new FetchError("timeout", "Délai dépassé.")); }, remaining);
+      // Destroying the socket is what stops the work on the server: Ollama ends a generation whose client left.
+      const abort = () => { request.destroy(); finish(new TaskAbortedError()); };
+      signal?.addEventListener("abort", abort, { once: true });
       request.on("error", error => finish(error));
       request.end(body);
     });
