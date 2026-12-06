@@ -121,7 +121,7 @@ export async function step<T>(key: string, label: string, work: () => T | Promis
   } catch (error) {
     // An unavailable model or an interruption postpones the task without failing it (worker.ts).
     const name = (error as { name?: unknown } | null)?.name;
-    finish(recorder, key, name === "InferenceUnavailableError" || name === "InferenceConfigError" ? "waiting" : name === "Interrupted" ? "interrupted" : "failed", stepFailure(error), undefined);
+    finish(recorder, key, name === "InferenceUnavailableError" || name === "InferenceConfigError" ? "waiting" : name === "Interrupted" || name === "TaskAbortedError" ? "interrupted" : "failed", stepFailure(error), undefined);
     throw error;
   }
 }

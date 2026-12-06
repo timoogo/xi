@@ -107,8 +107,10 @@ async function main() {
       return;
     }
     const canEvaluate = (agent: WatchAgent) => shouldPlanInference(bindSafely(llm, agent));
-    // Leave room before the next timer run; leases cover a pass that overruns anyway.
-    console.log(JSON.stringify(await tick({ db, accounts, sources, handlers, enrichment: discovery, reviews, canEvaluate, now, observer: event => logger({ ...event, ...(event.event === "worker.start" ? settings : {}) }), deadline: Date.now() + 8 * 60_000, concurrency: positive(process.env.XI_WATCH_CONCURRENCY, 2), inferenceConcurrency })));
+    // The pass is over at 8 min, with room before the next timer run: tasks still running are stopped then
+    // (their inference call cancelled) and resumed at a later pass from their validated stages.
+    const passEnd = Date.now() + 8 * 60_000;
+    console.log(JSON.stringify(await tick({ db, accounts, sources, handlers, enrichment: discovery, reviews, canEvaluate, now, observer: event => logger({ ...event, ...(event.event === "worker.start" ? settings : {}) }), deadline: passEnd, passEnd, concurrency: positive(process.env.XI_WATCH_CONCURRENCY, 2), inferenceConcurrency })));
   } finally {
     db.close();
   }

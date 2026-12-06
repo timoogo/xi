@@ -204,6 +204,15 @@ export function startRun(db: Database.Database, input: { id: string; jobId?: str
   // An earlier attempt still marked running was cut short (crash, restart, expired lease): say so explicitly.
   if (input.jobId) db.prepare("UPDATE xiagent_run SET status = 'interrupted', finished_at = ?, logs = json_insert(logs, '$[#]', json(?)) WHERE job_id = ? AND status = 'running' AND id != ?")
     .run(now, JSON.stringify({ at: now, level: "warn", message: "Tentative interrompue (redémarrage ou bail expiré) : reprise par une nouvelle tentative." }), input.jobId, input.id);
+  // The same attempt resumed after a stop that consumed no attempt (end of pass or of slot, wait): its row goes
+  // on and keeps its logs, so the stop stays in the history; its steps describe the resumed run, as before.
+  const resumed = db.prepare<[string], { status: string }>("SELECT status FROM xiagent_run WHERE id = ?").get(input.id);
+  if (resumed && resumed.status !== "running") {
+    db.prepare("UPDATE xiagent_run SET status = 'running', trigger = ?, started_at = ?, finished_at = NULL, error = NULL, result = NULL, logs = json_insert(logs, '$[#]', json(?)) WHERE id = ?")
+      .run(input.trigger, now, JSON.stringify({ at: now, level: "info", message: `Reprise. ${input.log ?? ""}`.trim() }), input.id);
+    resetSteps(db, input.id);
+    return input.id;
+  }
   db.prepare("INSERT OR REPLACE INTO xiagent_run (id, job_id, agent_id, owner, kind, trigger, status, attempt, max_attempts, started_at, logs) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)")
     .run(input.id, input.jobId ?? null, input.agentId, input.owner, input.kind, input.trigger, input.attempt ?? 1, input.maxAttempts ?? 1, now, JSON.stringify(logs));
   resetSteps(db, input.id);
@@ -212,6 +221,23 @@ export function startRun(db: Database.Database, input: { id: string; jobId?: str
 export function logRun(db: Database.Database, id: string, entry: RunLog) {
   db.prepare("UPDATE xiagent_run SET logs = json_insert(logs, '$[#]', json(?)) WHERE id = ?").run(JSON.stringify({ ...entry, message: entry.message.slice(0, 1_000) }), id);
 }
+/**
+ * Expected duration of a new attempt of each kind: the 90th percentile of its last 30 finished
+ * attempts that did real work (at least 1 s). Only kinds with 5 such attempts get one: without
+ * history nothing is assumed. Used to start, near the end of a pass, only what can still finish.
+ */
+export function attemptEstimates(db: Database.Database, kinds: readonly string[]) {
+  migrateOrchestrator(db);
+  const estimates = new Map<string, number>();
+  const recent = db.prepare<[string], { ms: number }>(`SELECT finished_at - started_at AS ms FROM xiagent_run
+    WHERE kind = ? AND status IN ('done', 'waiting') AND finished_at - started_at >= 1000 ORDER BY finished_at DESC LIMIT 30`);
+  for (const kind of kinds) {
+    const durations = recent.all(kind).map(row => row.ms).sort((a, b) => a - b);
+    if (durations.length >= 5) estimates.set(kind, durations[Math.ceil(0.9 * durations.length) - 1]);
+  }
+  return estimates;
+}
+
 export function finishRun(db: Database.Database, id: string, status: Exclude<RunStatus, "running">, now: number, extra: { result?: unknown; error?: string; log?: string; level?: RunLog["level"] } = {}) {
   if (extra.log) logRun(db, id, { at: now, level: extra.level ?? (status === "failed" ? "error" : status === "done" ? "info" : "warn"), message: extra.log });
   db.prepare("UPDATE xiagent_run SET status = ?, finished_at = ?, result = coalesce(?, result), error = ? WHERE id = ?")

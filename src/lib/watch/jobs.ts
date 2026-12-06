@@ -17,11 +17,13 @@ export type Job = {
   leaseToken: string | null; leaseUntil: number | null;
   lastError: string | null; result: unknown; createdAt: number; updatedAt: number;
   owner?: string | null; fairKey?: string; turn?: { fairKey: string; previous: number | null; current: number };
+  /** Cut by the end of a worker pass: claimed only at the start of a pass, before any other job (see `claim`). */
+  fullPass?: boolean;
 };
 type Row = {
   id: string; kind: string; key: string; payload: string; state: JobState; priority: number; run_after: number; attempts: number; max_attempts: number;
   lease_token: string | null; lease_until: number | null; last_error: string | null; result: string | null; created_at: number; updated_at: number;
-  fair_key: string | null; owner: string | null;
+  fair_key: string | null; owner: string | null; full_pass: number | null;
 };
 
 export function migrateWatchJobs(db: Database.Database) {
@@ -64,6 +66,9 @@ export function migrateWatchJobs(db: Database.Database) {
       }
     }
   }).immediate();
+  if (!db.prepare<[], { name: string }>("SELECT name FROM pragma_table_info('watch_job')").all().some(column => column.name === "full_pass")) {
+    db.exec("ALTER TABLE watch_job ADD COLUMN full_pass INTEGER NOT NULL DEFAULT 0");
+  }
   db.exec(`
     CREATE INDEX IF NOT EXISTS watch_job_claim ON watch_job (state, kind, run_after);
     CREATE INDEX IF NOT EXISTS watch_job_fair ON watch_job (fair_key, state);
@@ -90,7 +95,7 @@ export type ConcurrencyLimit = { kinds: readonly string[]; max: number };
 
 const toJob = (row: Row): Job => ({
   id: row.id, kind: row.kind, key: row.key, payload: JSON.parse(row.payload), state: row.state, priority: row.priority ?? 0,
-  owner: row.owner ?? null, fairKey: row.fair_key ?? "legacy",
+  owner: row.owner ?? null, fairKey: row.fair_key ?? "legacy", fullPass: row.full_pass === 1,
   runAfter: row.run_after, attempts: row.attempts, maxAttempts: row.max_attempts,
   leaseToken: row.lease_token, leaseUntil: row.lease_until, lastError: row.last_error,
   result: row.result === null ? null : JSON.parse(row.result), createdAt: row.created_at, updatedAt: row.updated_at,
@@ -131,21 +136,24 @@ export function createJobQueue(db: Database.Database, now: () => number = Date.n
   /**
    * Claims the due job of the given kinds with the highest aged priority plus stage bonus (oldest first on ties).
    * Kinds whose concurrency limit is reached are skipped. BEGIN IMMEDIATE: one claimer at a time across processes.
+   * Jobs cut by the end of an earlier pass (`full_pass`) are claimed only with `fullPass` (a claim made with a
+   * whole pass ahead), and then before any other: each pass gives at least one of them all its time, so a long
+   * job is never pushed back forever and never cut again for lack of time.
    */
-  const claimTransaction = db.transaction((wanted: string[], leaseMs: number, limits: readonly ConcurrencyLimit[]) => {
+  const claimTransaction = db.transaction((wanted: string[], leaseMs: number, limits: readonly ConcurrencyLimit[], fullPass: boolean) => {
     const at = now();
     const running = (kinds: readonly string[]) => (db.prepare<unknown[], { n: number }>(`SELECT count(*) AS n FROM watch_job WHERE state = 'running' AND lease_until > ? AND kind IN (${kinds.map(() => "?").join(", ")})`).get(at, ...kinds)!).n;
     const full = new Set(limits.filter(limit => limit.kinds.length && running(limit.kinds) >= limit.max).flatMap(limit => limit.kinds));
     const kinds = wanted.filter(kind => !full.has(kind));
     if (!kinds.length) return null;
     const placeholders = kinds.map(() => "?").join(", ");
-    type Due = Pick<Row, "id" | "kind" | "state" | "attempts" | "max_attempts" | "fair_key" | "owner" | "priority" | "created_at"> & { rowid: number; manual_rank: number | null; override_priority: number | null };
-    const due = db.prepare<unknown[], Due>(`SELECT j.id, j.kind, j.state, j.attempts, j.max_attempts, j.fair_key, j.owner, j.priority, j.created_at, j.rowid AS rowid, o.manual_rank, o.priority AS override_priority FROM watch_job j
+    type Due = Pick<Row, "id" | "kind" | "state" | "attempts" | "max_attempts" | "fair_key" | "owner" | "priority" | "created_at" | "full_pass"> & { rowid: number; manual_rank: number | null; override_priority: number | null };
+    const due = db.prepare<unknown[], Due>(`SELECT j.id, j.kind, j.state, j.attempts, j.max_attempts, j.fair_key, j.owner, j.priority, j.created_at, j.full_pass, j.rowid AS rowid, o.manual_rank, o.priority AS override_priority FROM watch_job j
       LEFT JOIN watch_job_override o ON o.job_id = j.id AND o.owner = j.owner
-      WHERE j.kind IN (${placeholders}) AND o.held_at IS NULL
+      WHERE j.kind IN (${placeholders}) AND o.held_at IS NULL AND (? = 1 OR j.full_pass = 0)
       AND ((j.state = 'pending' AND j.run_after <= ?) OR (j.state = 'running' AND j.lease_until <= ?))`);
     for (;;) {
-      const rows = due.all(...kinds, at, at);
+      const rows = due.all(...kinds, fullPass ? 1 : 0, at, at);
       // Exhausted expired leases can no longer run. Finalize all of them before choosing
       // the next slot, independently of priority or round-robin ordering.
       const exhausted = rows.filter(row => row.state === "running" && row.attempts >= row.max_attempts);
@@ -154,7 +162,8 @@ export function createJobQueue(db: Database.Database, now: () => number = Date.n
         for (const row of exhausted) finish.run("Lease expired after the last attempt.", at, row.id);
         continue;
       }
-      const candidates: Candidate[] = rows.map(row => ({ id: row.id, kind: row.kind, rowid: row.rowid, fairKey: row.fair_key ?? "legacy", owner: row.owner,
+      const cut = rows.filter(row => row.full_pass === 1);
+      const candidates: Candidate[] = (cut.length ? cut : rows).map(row => ({ id: row.id, kind: row.kind, rowid: row.rowid, fairKey: row.fair_key ?? "legacy", owner: row.owner,
         priority: row.priority, createdAt: row.created_at,
         override: row.manual_rank !== null || row.override_priority !== null ? { rank: row.manual_rank, priority: row.override_priority } : null }));
       const served = new Map(db.prepare<[], { fair_key: string; last_served_at: number }>("SELECT fair_key, last_served_at FROM watch_fairness").all().map(row => [row.fair_key, row.last_served_at]));
@@ -173,9 +182,9 @@ export function createJobQueue(db: Database.Database, now: () => number = Date.n
       return { ...toJob(db.prepare<[string], Row>("SELECT * FROM watch_job WHERE id = ?").get(row.id)!), turn: { fairKey: pick.slot.fairKey, previous, current } };
     }
   });
-  function claim(kinds: string[], leaseMs: number, limits: readonly ConcurrencyLimit[] = []): Job | null {
+  function claim(kinds: string[], leaseMs: number, limits: readonly ConcurrencyLimit[] = [], { fullPass = true }: { fullPass?: boolean } = {}): Job | null {
     if (!kinds.length) return null;
-    return claimTransaction.immediate(kinds, leaseMs, limits);
+    return claimTransaction.immediate(kinds, leaseMs, limits, fullPass);
   }
 
   /** Undo a refused admission only if no later claim has consumed this key's turn. */
@@ -200,17 +209,17 @@ export function createJobQueue(db: Database.Database, now: () => number = Date.n
    * holds (the awaited event happened while the job was still running), the job is due at once.
    * Whoever wakes the job updates it in a transaction too, so the event is never missed in between.
    */
-  function wait(job: Job, until: number, reason: string, ready?: () => boolean) {
-    const write = () => db.prepare(`UPDATE watch_job SET state = 'pending', attempts = attempts - 1, run_after = @until, last_error = @reason, lease_token = NULL, lease_until = NULL, updated_at = @at ${held}`)
-      .run({ id: job.id, token: job.leaseToken, until: ready?.() ? now() : until, reason: reason.slice(0, 500), at: now() }).changes === 1;
+  function wait(job: Job, until: number, reason: string, ready?: () => boolean, { fullPass = false }: { fullPass?: boolean } = {}) {
+    const write = () => db.prepare(`UPDATE watch_job SET state = 'pending', attempts = attempts - 1, run_after = @until, last_error = @reason, full_pass = max(full_pass, @fullPass), lease_token = NULL, lease_until = NULL, updated_at = @at ${held}`)
+      .run({ id: job.id, token: job.leaseToken, until: ready?.() ? now() : until, reason: reason.slice(0, 500), fullPass: fullPass ? 1 : 0, at: now() }).changes === 1;
     return ready ? db.transaction(write).immediate() : write();
   }
   /** A permanent error (invalid data, refused configuration) is final at once: never retried in a loop. */
-  function fail(job: Job, error: unknown, { permanent = false } = {}) {
+  function fail(job: Job, error: unknown, { permanent = false, fullPass = false } = {}) {
     const at = now();
     const final = permanent || job.attempts >= job.maxAttempts;
-    return db.prepare(`UPDATE watch_job SET state = @state, run_after = @runAfter, last_error = @error, lease_token = NULL, lease_until = NULL, updated_at = @at ${held}`)
-      .run({ id: job.id, token: job.leaseToken, state: final ? "failed" : "pending", runAfter: final ? job.runAfter : at + retryDelay(job.attempts), error: describe(error), at }).changes === 1;
+    return db.prepare(`UPDATE watch_job SET state = @state, run_after = @runAfter, last_error = @error, full_pass = max(full_pass, @fullPass), lease_token = NULL, lease_until = NULL, updated_at = @at ${held}`)
+      .run({ id: job.id, token: job.leaseToken, state: final ? "failed" : "pending", runAfter: final ? job.runAfter : at + retryDelay(job.attempts), error: describe(error), fullPass: fullPass ? 1 : 0, at }).changes === 1;
   }
 
   /** A pending job withdrawn before it started (a cancelled pipeline): final, never claimed. Running jobs finish. */
