@@ -238,6 +238,44 @@ export function attemptEstimates(db: Database.Database, kinds: readonly string[]
   return estimates;
 }
 
+/**
+ * Kinds whose work has a checkpoint: a validated step after which the task may stop, keep what it validated and
+ * finish in a later pass with a whole pass ahead. An evaluation stops after its relevance stage when the rest
+ * (same-event check, novelty, extraction, verification) is not expected to end within the pass: the ends of
+ * passes are then spent assessing the relevance of more stories instead of being left idle.
+ */
+export const CHECKPOINTS: Readonly<Record<string, string>> = { "evaluate-story": "relevance" };
+
+/**
+ * For kinds with a checkpoint, from their last 30 attempts that did each part (at least 5, at least 1 s each, the
+ * 90th percentile as in attemptEstimates): `entry`, the time from the start of an attempt to its checkpoint step
+ * done by the model; `rest`, the time from that step (or from the start of an attempt that reused it) to the end
+ * of an attempt that went on with the model. `entry` decides whether such a task may still start near the end of
+ * a pass, `rest` whether it goes on past its checkpoint.
+ */
+export function checkpointEstimates(db: Database.Database, kinds: readonly string[]) {
+  migrateOrchestrator(db);
+  migrateRunSteps(db);
+  const entry = new Map<string, number>();
+  const rest = new Map<string, number>();
+  const p90 = (values: number[]) => { const sorted = values.filter(ms => ms >= 1000).sort((a, b) => a - b); return sorted.length >= 5 ? sorted[Math.ceil(0.9 * sorted.length) - 1] : undefined; };
+  for (const kind of kinds) {
+    const step = CHECKPOINTS[kind];
+    if (!step) continue;
+    const reached = db.prepare<[string, string], { ms: number }>(`SELECT s.finished_at - r.started_at AS ms FROM xiagent_run r JOIN xiagent_run_step s ON s.run_id = r.id
+      WHERE r.kind = ? AND s.key = ? AND s.state = 'done' AND s.model IS NOT NULL AND s.finished_at IS NOT NULL ORDER BY s.finished_at DESC LIMIT 30`).all(kind, step).map(row => row.ms);
+    const after = db.prepare<[string, string, string], { ms: number }>(`SELECT r.finished_at - coalesce(c.finished_at, r.started_at) AS ms FROM xiagent_run r
+      LEFT JOIN xiagent_run_step c ON c.run_id = r.id AND c.key = ? AND c.state = 'done' AND c.model IS NOT NULL
+      WHERE r.kind = ? AND r.status = 'done' AND r.finished_at IS NOT NULL
+      AND EXISTS (SELECT 1 FROM xiagent_run_step s WHERE s.run_id = r.id AND s.key != ? AND s.model IS NOT NULL AND s.seq > coalesce(c.seq, -1))
+      ORDER BY r.finished_at DESC LIMIT 30`).all(step, kind, step).map(row => row.ms);
+    const a = p90(reached), b = p90(after);
+    if (a !== undefined) entry.set(kind, a);
+    if (b !== undefined) rest.set(kind, b);
+  }
+  return { entry, rest };
+}
+
 export function finishRun(db: Database.Database, id: string, status: Exclude<RunStatus, "running">, now: number, extra: { result?: unknown; error?: string; log?: string; level?: RunLog["level"] } = {}) {
   if (extra.log) logRun(db, id, { at: now, level: extra.level ?? (status === "failed" ? "error" : status === "done" ? "info" : "warn"), message: extra.log });
   db.prepare("UPDATE xiagent_run SET status = ?, finished_at = ?, result = coalesce(?, result), error = ? WHERE id = ?")

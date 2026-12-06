@@ -831,6 +831,21 @@ passes concurrentes ne prennent jamais la même tâche.
 - Vers la fin, seuls les types de tâches dont la durée attendue tient encore sont
   démarrés : 90e centile des 30 dernières tentatives réelles du même type (au moins
   5 tentatives d’une seconde ou plus ; sans historique, rien n’est supposé).
+- Point de contrôle de l’évaluation (`CHECKPOINTS`, orchestrator.ts) : une
+  évaluation peut démarrer dès que son étape de pertinence tient dans la passe
+  (90e centile du temps jusqu’à cette étape). Une fois la pertinence validée, elle
+  ne poursuit (même événement, nouveauté, extraction, vérification) que si la
+  suite tient aussi (90e centile de la suite) ; sinon elle s’arrête là, garde sa
+  pertinence et reprend au début d’une passe suivante avec toute la passe, sans
+  consommer de tentative ni s’arrêter une seconde fois. Les fins de passe servent
+  ainsi à évaluer la pertinence d’autres actualités au lieu de rester inactives.
+  Rien n’est rejeté à ce point : le seuil de pertinence et son motif sont ceux de
+  l’étape de pertinence, qui reste sémantique (le modèle lit le périmètre et
+  l’actualité, dans leurs langues). Parmi les évaluations d’un agent qui attendent
+  leur analyse approfondie, les plus pertinentes passent d’abord : la pertinence
+  relève leur priorité de 0 (au seuil) à 4 (à 1), sans changer de bande
+  (`relevancePriority`), donc sans passer devant une demande manuelle ou un
+  événement majeur.
 - À la fin, une tâche encore en cours est arrêtée et son appel au modèle annulé :
   la connexion est fermée, Ollama arrête aussitôt la génération. La tâche garde ce
   qu’elle a validé (étapes de l’évaluation, résultats d’enrichissement) et reprend
@@ -842,13 +857,14 @@ passes concurrentes ne prennent jamais la même tâche.
   pourtant une passe entière, l’arrêt compte comme une tentative échouée : après
   sa dernière tentative, elle échoue visiblement (« plus longue que la durée
   maximale d’une passe ») au lieu de boucler.
-- Sa priorité vaut dans le tour de son ΞAgent, pas devant les autres agents : le
-  tour est choisi comme d’habitude (l’agent servi le moins récemment), et un agent
-  qui a une tâche arrêtée consacre son tour à celle-ci. En attendant, ses autres
-  tâches ne sont pas prises en cours de passe ; il devient donc vite l’agent servi
-  le moins récemment, et sa tâche reprend au plus tard après un tour de chaque
-  autre agent en attente. Une tâche longue ou récalcitrante n’occupe ainsi que
-  les tours de son propre agent.
+- Les passes entières tournent entre agents sur un tour qui leur est propre
+  (`pass:<agent>` dans `watch_fairness`) : chaque passe commence par l’agent qui
+  n’en a pas eu depuis le plus longtemps, qui la consacre à sa tâche qui en a
+  besoin (arrêtée en fin de passe ou à son point de contrôle), s’il en a une. La
+  priorité d’une telle tâche vaut donc dans le tour de son agent, jamais devant
+  les autres : une tâche longue ou récalcitrante n’occupe que les passes de son
+  propre agent. Le reste de la passe tourne entre agents sur le tour habituel,
+  sans jamais prendre une tâche qui attend une passe entière.
 - Durées distinctes : `XI_WATCH_PASS_SECONDS` borne l’exécution des tâches.
   L’arrêt des tâches encore en cours s’y ajoute (annulation immédiate des appels
   au modèle, au plus 15 s d’attente), puis le nettoyage de fin de passe. Le

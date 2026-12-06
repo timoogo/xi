@@ -12,9 +12,10 @@ import { createPublicationStore } from "../src/lib/publications/store";
 import { openVault } from "../src/lib/publications/vault";
 import { createTopicStore } from "../src/lib/topics/store";
 import { watchDiagnostics } from "../src/lib/watch/diagnostics";
-import { articleBody, chooseLane, extractionSchema, PROMPT_VERSION, scoreImportance, verificationOutcome, verifyClaims, type EvidenceSource, type Extraction } from "../src/lib/watch/evaluate";
+import { articleBody, chooseLane, extractionSchema, PROMPT_VERSION, relevancePriority, scoreImportance, verificationOutcome, verifyClaims, type EvidenceSource, type Extraction } from "../src/lib/watch/evaluate";
 import { askJson, createLocalInference, InferenceConfigError, InferenceOutputError, InferenceUnavailableError, inferenceConfigFromEnv, isLocalAddress, type ChatRequest } from "../src/lib/watch/inference";
 import { createJobQueue } from "../src/lib/watch/jobs";
+import { checkpointEstimates, startRun } from "../src/lib/watch/orchestrator";
 import { createPoliteFetch, createSafeFetch } from "../src/lib/watch/net";
 import { createSourceStore } from "../src/lib/watch/sources";
 import { recordEntries } from "../src/lib/watch/stories";
@@ -618,4 +619,67 @@ test("pipeline: unavailable server keeps the job and the completed stages; inval
   // The failed mandatory inference is a failed execution in the history, never a success.
   const runs = db.prepare("SELECT status, error FROM xiagent_run WHERE kind = 'evaluate-story' AND error LIKE '%non conforme%' ORDER BY started_at, attempt").all() as { status: string; error: string }[];
   assert.deepEqual(runs.map(run => run.status), ["retrying", "retrying", "failed"]);
+});
+
+test("checkpoint: near the end of a pass, relevance is assessed and the deep analysis waits for a whole pass, most relevant first", { timeout: 30_000 }, async t => {
+  const w = await world(t);
+  const { db, accounts, sources, politiks } = w;
+  const agentId = await w.agent("alice", politiks);
+  const a = await w.approved("alice", "https://a.example/rss", "Source A", [politiks]);
+  const clock = Date.parse("2026-01-15T12:00:00Z");
+  const entry = (n: number, title: string, summary: string) => ({ url: `https://a.example/${n}`, guid: null, title, summary: completeSummary(summary), publishedAt: null, author: null, credits: [], links: [] });
+  recordEntries(db, { owner: "alice", source: { ...a, ownerGroup: null }, entries: [
+    entry(1, "Le gouvernement présente son budget", "Le gouvernement a présenté mercredi le projet de budget pour 2027."),
+    entry(2, "Un festival de jazz ouvre à Marciac", "Le festival de jazz de Marciac a ouvert ses portes samedi avec un concert gratuit."),
+  ], now: clock });
+  const model = fakeModel((stage, prompt) => {
+    const budget = prompt.includes("budget");
+    if (stage === "relevance") return { relevant: true, score: budget ? 0.95 : 0.6, topic: "T1", justification: "Périmètre.", outOfScope: [] };
+    if (stage === "novelty") return { novelty: 1, kind: "new", justification: "Nouveau." };
+    return budget
+      ? { claims: [{ text: "Le gouvernement a présenté le budget 2027.", kind: "fact", attribution: null, evidence: [{ item: "I1", quote: "Le gouvernement a présenté mercredi le projet de budget pour 2027" }] }], contradictions: [], impact: { score: 0.6, reasons: ["Budget."] } }
+      : { claims: [{ text: "Le festival de jazz de Marciac a ouvert samedi.", kind: "fact", attribution: null, evidence: [{ item: "I1", quote: "Le festival de jazz de Marciac a ouvert ses portes samedi" }] }], contradictions: [], impact: { score: 0.3, reasons: ["Culture."] } };
+  });
+  // History of real attempts: relevance reached 2 s after the start, the rest of an evaluation takes 10 minutes.
+  checkpointEstimates(db, []);
+  const step = db.prepare("INSERT INTO xiagent_run_step (run_id, key, seq, label, state, attempt, started_at, finished_at, model) VALUES (?, ?, ?, ?, 'done', 1, ?, ?, 'modele-local')");
+  for (let i = 0; i < 5; i++) {
+    const start = clock - (i + 1) * HOUR;
+    startRun(db, { id: `history-${i}`, agentId, owner: "alice", kind: "evaluate-story", trigger: "calendar" }, start);
+    step.run(`history-${i}`, "relevance", 1, "Analyse de pertinence", start, start + 2_000);
+    step.run(`history-${i}`, "extraction", 2, "Extraction", start + 2_000, start + 602_000);
+    db.prepare("UPDATE xiagent_run SET status = 'done', finished_at = ? WHERE id = ?").run(start + 602_000, `history-${i}`);
+  }
+  assert.deepEqual(Object.fromEntries(Object.values(checkpointEstimates(db, ["evaluate-story"])).map((map, i) => [i ? "rest" : "entry", map.get("evaluate-story")])), { entry: 2_000, rest: 600_000 });
+
+  const handlers = engineHandlers({ db, accounts, topics: w.topics, publications: createPublicationStore({ vault: w.vault, db }), sources, fetch: createPoliteFetch({ db, fetch: createSafeFetch() }), llm: bindTo(model.inference), settings: { autoPublish: false, allowPublic: false }, now: () => new Date(clock) });
+  const pass = (seconds: number) => tick({ db, accounts, sources, handlers: { "evaluate-story": handlers["evaluate-story"] }, canEvaluate: () => true, now: () => new Date(clock), passEnd: clock + seconds * 1_000 });
+  const stages = () => model.calls.map(call => `${call.stage}:${call.story.includes("budget") ? "budget" : "jazz"}`);
+
+  // One minute left: both stories are assessed, none goes into the deep analysis; nothing is rejected.
+  const first = await pass(60);
+  assert.equal(first.waiting, 2);
+  assert.deepEqual(stages().sort(), ["relevance:budget", "relevance:jazz"]);
+  const jobs = () => db.prepare("SELECT json_extract(payload, '$.storyId') AS story, state, full_pass AS fullPass, priority, attempts FROM watch_job WHERE kind = 'evaluate-story' ORDER BY priority DESC").all() as { state: string; fullPass: number; priority: number; attempts: number }[];
+  assert.deepEqual(jobs().map(job => [job.state, job.fullPass, job.priority, job.attempts]), [["pending", 1, 4, 0], ["pending", 1, 1, 0]], "ranked by relevance, no attempt consumed");
+  const waiting = db.prepare("SELECT status, reason FROM watch_candidate WHERE agent_id = ? ORDER BY relevance DESC").all(agentId) as { status: string; reason: string }[];
+  assert.deepEqual(waiting.map(row => row.status), ["evaluating", "evaluating"]);
+  assert.match(waiting[0].reason, /Pertinence validée \(0\.95\) : analyse approfondie au début d’une prochaine passe/);
+
+  // The next pass, even as short: the most relevant story goes on from its validated relevance with the whole pass,
+  // without asking it again and without stopping at its checkpoint twice; the other one needs a whole pass too,
+  // so it is not started at the end of this one.
+  await pass(60);
+  assert.deepEqual(stages().slice(2).filter(stage => !stage.startsWith("merge") && !stage.startsWith("novelty")), ["extraction:budget"]);
+  await pass(3_600);
+  assert.deepEqual(stages().slice(2).filter(stage => !stage.startsWith("merge") && !stage.startsWith("novelty")), ["extraction:budget", "extraction:jazz"]);
+  assert.equal(model.calls.filter(call => call.stage === "relevance").length, 2, "relevance asked once per story");
+  assert.deepEqual(jobs().map(job => job.state), ["done", "done"]);
+});
+
+test("checkpoint: relevance raises an evaluation's rank within its band, never beyond", () => {
+  assert.deepEqual([0.5, 0.6, 0.75, 0.95, 1].map(score => relevancePriority(0, score)), [0, 1, 2, 4, 4]);
+  assert.equal(relevancePriority(5, 1), 9, "a manual request stays in its band");
+  assert.equal(relevancePriority(10, 0.95), 14, "a major event stays in its band");
+  assert.equal(relevancePriority(3, 1), 4, "never past the band's top");
 });

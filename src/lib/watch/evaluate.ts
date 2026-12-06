@@ -10,7 +10,7 @@ import { runningAgents } from "./collect";
 import { askJson, InferenceConfigError, InferenceOutputError, InferenceUnavailableError } from "./inference";
 import { bindSafely, describeLLM, type BindLLM } from "./llm-binding";
 import type { InferenceStage } from "./stages";
-import { PRIORITY, type JobQueue } from "./jobs";
+import { BAND_WIDTH, PRIORITY, type JobQueue } from "./jobs";
 import { itemEnrichments, targetPending } from "./enrichment/store";
 import { enrichmentDomain } from "../xiagents/enrichment-config";
 import { resolveSettings } from "../config/resolver";
@@ -22,6 +22,7 @@ import { isOfficialUrl, type SourceStore } from "./sources";
 import { EVENT_THRESHOLD, eventSimilarity, mergeStories, migrateWatchItems, signature, tokens } from "./stories";
 import { itemCarriers, trustResolver, type Trust } from "./trust";
 import { step, stepLog, stepOutcome } from "./steps";
+import { taskRestFits } from "./events";
 import type { Handler, HandlerResult } from "./worker";
 
 /**
@@ -333,6 +334,17 @@ function candidates(db: Database.Database, now: () => number) {
 
 const data = (row: CandidateRow | null): StageData => (row ? JSON.parse(row.data) : {});
 
+/**
+ * Priority of an evaluation waiting for its deep analysis: its own priority raised by its relevance, from 0 at the
+ * relevance threshold to BAND_WIDTH - 1 at 1, so that the agent's most relevant stories are analysed first. It
+ * never leaves its band (scheduling.ts): manual and major requests keep their rank among other jobs.
+ */
+export function relevancePriority(priority: number, score: number) {
+  const bonus = Math.round(Math.min(1, Math.max(0, (score - RELEVANCE_MIN) / (1 - RELEVANCE_MIN))) * (BAND_WIDTH - 1));
+  const top = Math.floor(priority / BAND_WIDTH) * BAND_WIDTH + BAND_WIDTH - 1;
+  return Math.min(priority + bonus, top);
+}
+
 // ---------------------------------------------------------------- planning
 
 /**
@@ -590,6 +602,17 @@ export function evaluateHandler({ db, accounts, topics, publications, sources, l
       }, { dependsOn: ["evidence"] });
       if (!relevance.relevant || relevance.score < RELEVANCE_MIN || !relevance.topicId) {
         return finish("rejected", `Hors périmètre (pertinence ${relevance.score}) : ${relevance.justification}`);
+      }
+
+      // Checkpoint (orchestrator.ts CHECKPOINTS): relevance is validated and kept. When the rest of the evaluation
+      // is not expected to end within the worker pass, it goes on at the start of a later pass with a whole pass
+      // ahead, ranked by this relevance among the agent's stories waiting for it; meanwhile the pass assesses the
+      // relevance of other stories. Nothing is rejected here: the rest is only postponed. Never twice for a job.
+      if (!job.fullPass && !taskRestFits()) {
+        const reason = `Pertinence validée (${relevance.score}) : analyse approfondie au début d’une prochaine passe, faute de temps dans celle-ci.`;
+        save("relevance", { reason });
+        stepLog(reason);
+        return { status: "wait", until: new Date(now()), reason, fullPass: true, priority: relevancePriority(job.priority ?? PRIORITY.ordinary, relevance.score) };
       }
 
       // 2. Same event described in other words: near-miss stories are checked by the model.

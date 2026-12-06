@@ -7,7 +7,7 @@ import type { AccountStore } from "../accounts/store";
 import type { PublicationStore } from "../publications/store";
 import { createJobQueue, retryDelay, PRIORITY, type ConcurrencyLimit, type Job, type JobQueue } from "./jobs";
 import { DIFFUSION_KIND, SYSTEM_TASK_KIND } from "./orchestrator";
-import { activeGrants, admit, attemptEstimates, catchUp, classifyError, drainLimits, finishRun, globalRetentionDays, INFERENCE_KINDS, jobAgent, jobTrigger, OUTAGE_MS, purgeRuns, reconcileRuns, startRun, type Admission } from "./orchestrator";
+import { activeGrants, admit, attemptEstimates, catchUp, checkpointEstimates, classifyError, drainLimits, finishRun, globalRetentionDays, INFERENCE_KINDS, jobAgent, jobTrigger, OUTAGE_MS, purgeRuns, reconcileRuns, startRun, type Admission } from "./orchestrator";
 import { inferenceProgress, withSteps } from "./steps";
 import { agentSchedule, publishOpen, watchOpen } from "../xiagents/schedule";
 export { PRIORITY };
@@ -29,7 +29,12 @@ import { enrichItemHandler, planEnrichment } from "./enrichment/service";
 import { purgeEnrichment } from "./enrichment/store";
 
 /** `ready` (wait): the awaited event, rechecked atomically with the wait so a wake-up during the run is never lost. */
-export type HandlerResult = { status: "done"; result?: unknown } | { status: "wait"; until: Date; reason: string; ready?: () => boolean };
+/**
+ * `wait` with `fullPass`: stopped at its checkpoint because the rest did not fit in the pass (events.ts
+ * `taskRestFits`): it goes on from its validated steps at the start of a later pass, in its owner's whole-pass turn.
+ * `priority`: the job's new priority, from what its own work found (e.g. the relevance of a story).
+ */
+export type HandlerResult = { status: "done"; result?: unknown } | { status: "wait"; until: Date; reason: string; ready?: () => boolean; fullPass?: boolean; priority?: number };
 export type Handler = (job: Job) => Promise<HandlerResult>;
 const SLOW_INDEX_MS = 2_000;
 /**
@@ -88,10 +93,14 @@ export async function drainJobs({ queue, handlers, leaseMs = 5 * 60_000, maxJobs
   let started = 0;
   const kinds = Object.keys(handlers);
   const estimates = passEnd !== undefined && control ? attemptEstimates(control.db, kinds) : new Map<string, number>();
+  // A kind with a checkpoint may start as long as its checkpoint can be reached; it goes past it only if the rest fits.
+  const checkpoints = passEnd !== undefined && control ? checkpointEstimates(control.db, kinds) : { entry: new Map<string, number>(), rest: new Map<string, number>() };
+  for (const [kind, ms] of checkpoints.entry) estimates.set(kind, ms);
   /** `wholePass`: claimed with the whole pass ahead. Returns false when the job was not admitted (not started). */
   async function runOne(job: Job, wholePass: boolean): Promise<boolean> {
     const abort = new AbortController();
-    const scope = taskScope(job, observer, abort.signal);
+    const rest = checkpoints.rest.get(job.kind);
+    const scope = taskScope(job, observer, abort.signal, passEnd === undefined || rest === undefined ? undefined : () => clock() + rest <= passEnd);
     let ran = true;
     const startedAt = performance.now();
     await scope.run(async () => {
@@ -144,7 +153,7 @@ export async function drainJobs({ queue, handlers, leaseMs = 5 * 60_000, maxJobs
           work = running;
           const result = await Promise.race([running, interrupted]);
           if (result.status === "done" && ["evaluate-story", "draft-candidate"].includes(job.kind)) editorialDecision((result.result as { outcome?: string } | undefined)?.outcome ?? "");
-          if (result.status === "wait") { applied = queue.wait(job, result.until.getTime(), result.reason, result.ready); outcome = "waiting"; record("waiting", { log: result.reason }); }
+          if (result.status === "wait") { applied = queue.wait(job, result.until.getTime(), result.reason, result.ready, { fullPass: result.fullPass, priority: result.priority }); outcome = "waiting"; record("waiting", { log: result.reason }); }
           else { applied = queue.complete(job, result.result ?? null); outcome = "done"; record("done", { result: result.result ?? null, log: "Terminée." }); }
         } catch (error) {
           // Nothing is written for a stopped task until it has really stopped: no late write after its job moved on.

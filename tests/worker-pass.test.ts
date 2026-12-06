@@ -251,11 +251,10 @@ test("the priority of cut tasks does not starve other agents: each pass still se
     await drainJobs({ queue: s.queue, handlers, control: s.control, passEnd: Date.now() + 250 });
   }
   const bPasses = served.filter(item => item.agent === "B").map(item => item.pass);
-  // A cut task waits for its agent's turn: A, served in pass 1, does not take pass 2 from B, and its other tasks
-  // do not fill the rest of the pass while its cut task waits. However large A's backlog, B is not delayed.
-  assert.deepEqual(bPasses, [2, 2, 2, 2], `B served at passes ${bPasses}`);
-  const aCut = served.filter(item => item.agent === "A").map(item => item.pass);
-  assert.ok(aCut.every((at, i) => i === 0 || at - aCut[i - 1] <= 2), `A served at passes ${aCut}`);
+  // Whole passes alternate between agents, and so do the ends of passes: however large A's backlog of tasks
+  // needing more than a pass, B is served in every pass from its first turn on.
+  assert.equal(bPasses.length, 4);
+  assert.ok(bPasses[0] <= 2 && bPasses.every((at, i) => i === 0 || at - bPasses[i - 1] <= 1), `B served at passes ${bPasses}`);
   assert.equal(s.db.prepare("SELECT count(*) FROM watch_job WHERE state != 'done'").pluck().get(), 0, "A's long tasks all finish too");
   assert.equal(s.db.prepare("SELECT max(attempts) FROM watch_job").pluck().get(), 1, "no attempt lost to the cuts");
 });
@@ -276,26 +275,38 @@ test("among cut tasks of several agents, fairness still decides who goes first",
   assert.equal(s.queue.claim(["long"], 60_000)?.key, "a-2", "unflagged jobs once the cut ones are claimed");
 });
 
-test("a cut task is resumed in its agent's turn, without starving the other agents", () => {
+test("whole passes rotate between agents: a stubborn cut task of one agent never starves the others", () => {
+  const s = setup();
+  const enqueue = (key: string, agentId: string) => s.queue.enqueue({ kind: "long", key, payload: { agentId }, owner: "alice", runAfter: Date.now(), maxAttempts: 9 });
+  enqueue("a-1", "agent-a");
+  for (const key of ["b-1", "b-2", "b-3"]) enqueue(key, "agent-b");
+  // A's task is cut at the end of every pass (as the stubborn extraction on the Pi was): each pass starts with a
+  // whole-pass claim, which goes to the agent least recently given a whole pass.
+  const order: string[] = [];
+  for (let pass = 0; pass < 5; pass++) {
+    const job = s.queue.claim(["long"], 60_000)!;
+    order.push(job.key);
+    if (job.key === "a-1") assert.ok(s.queue.wait(job, Date.now(), "cut", undefined, { fullPass: true }));
+    else assert.ok(s.queue.complete(job));
+  }
+  assert.deepEqual(order, ["a-1", "b-1", "a-1", "b-2", "a-1"]);
+});
+
+test("the end of a pass serves other tasks, on its own turns, and never a task waiting for a whole pass", () => {
   const s = setup();
   const enqueue = (key: string, agentId: string) => s.queue.enqueue({ kind: "long", key, payload: { agentId }, owner: "alice", runAfter: Date.now(), maxAttempts: 3 });
-  enqueue("b-1", "agent-b");
-  enqueue("b-2", "agent-b");
-  enqueue("a-1", "agent-a");
-  enqueue("a-2", "agent-a");
-  // Pass 1: B first (created first), then A, whose task is cut by the end of the pass.
+  for (const key of ["b-1", "a-1", "a-2", "b-2"]) enqueue(key, key.startsWith("a") ? "agent-a" : "agent-b");
+  // Pass 1: the whole pass goes to B (created first); at its end, A's task starts, and is cut.
   const b1 = s.queue.claim(["long"], 60_000)!;
   assert.equal(b1.key, "b-1");
   assert.ok(s.queue.complete(b1));
   const a1 = s.queue.claim(["long"], 60_000, [], { fullPass: false })!;
   assert.equal(a1.key, "a-1");
   assert.ok(s.queue.wait(a1, Date.now(), "cut", undefined, { fullPass: true }));
-  // Pass 2: A was served last, so B's turn comes first, even though A has a cut task.
-  assert.equal(s.queue.claim(["long"], 60_000)?.key, "b-2", "the cut task does not jump ahead of the other agents");
-  // Within a pass, A's other tasks wait: A keeps its next turn for its cut task.
-  assert.equal(s.queue.claim(["long"], 60_000, [], { fullPass: false }), null);
-  // Pass 3: A's turn, spent on its cut task with the whole pass, before its other task.
+  // Pass 2: A has not had a whole pass yet: it gets this one, for its cut task first.
   assert.equal(s.queue.claim(["long"], 60_000)?.key, "a-1");
+  // The rest of the pass rotates on its own turns (A was served there last), never on a task needing a whole pass.
+  assert.equal(s.queue.claim(["long"], 60_000, [], { fullPass: false })?.key, "b-2");
   assert.equal(s.queue.claim(["long"], 60_000, [], { fullPass: false })?.key, "a-2");
 });
 
