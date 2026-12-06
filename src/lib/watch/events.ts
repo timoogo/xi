@@ -62,11 +62,12 @@ export function emit(observer: WatchObserver | undefined, event: WatchEvent) {
   try { observer?.(event); } catch { /* Observability is best effort. */ }
 }
 /** `signal`: aborted when the worker stops the task; inference calls made inside it are cancelled. */
-type Scope = { observer?: WatchObserver; context: Pick<WatchEvent, "jobId" | "kind" | "agentId" | "sourceId" | "storyId">; closed: boolean; cleanups: Set<() => void>; signal?: AbortSignal };
+/** `restFits`: whether the rest of the task's work, after its checkpoint, is expected to end within the pass. */
+type Scope = { observer?: WatchObserver; context: Pick<WatchEvent, "jobId" | "kind" | "agentId" | "sourceId" | "storyId">; closed: boolean; cleanups: Set<() => void>; signal?: AbortSignal; restFits?: () => boolean };
 const scopes = new AsyncLocalStorage<Scope>();
-export function taskScope(job: Job, observer?: WatchObserver, signal?: AbortSignal) {
+export function taskScope(job: Job, observer?: WatchObserver, signal?: AbortSignal, restFits?: () => boolean) {
   const payload = job.payload as { agentId?: string; sourceId?: string; storyId?: string } | null;
-  const scope: Scope = { observer, context: { jobId: job.id, kind: job.kind, agentId: payload?.agentId, sourceId: payload?.sourceId, storyId: payload?.storyId }, closed: false, cleanups: new Set(), signal };
+  const scope: Scope = { observer, context: { jobId: job.id, kind: job.kind, agentId: payload?.agentId, sourceId: payload?.sourceId, storyId: payload?.storyId }, closed: false, cleanups: new Set(), signal, restFits };
   return {
     run: <T>(work: () => T) => scopes.run(scope, work),
     emit: (event: WatchEvent) => { if (!scope.closed) emit(observer, { ...scope.context, ...event }); },
@@ -77,6 +78,14 @@ export function taskScope(job: Job, observer?: WatchObserver, signal?: AbortSign
 export function taskSignal(): AbortSignal | undefined {
   const scope = scopes.getStore();
   return scope && !scope.closed ? scope.signal : undefined;
+}
+/**
+ * At a task's checkpoint (orchestrator.ts `CHECKPOINTS`): whether the rest of its work is expected to end before
+ * the end of the worker pass. True outside a task, without a pass end or without enough history to estimate it.
+ */
+export function taskRestFits(): boolean {
+  const scope = scopes.getStore();
+  return !scope || scope.closed || !scope.restFits || scope.restFits();
 }
 /** Waits `ms`, or rejects with TaskAbortedError as soon as the running task is stopped. */
 export function taskSleep(ms: number): Promise<void> {
