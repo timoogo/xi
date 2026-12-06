@@ -40,7 +40,9 @@ avec elle.
 | `XI_WORKER_CADENCE_SECONDS` | `600` | Cadence déclarée des passes ; doit correspondre au timer systemd (60 en développement). |
 | `XI_AUTONOMY_MIN_COLLECT_SECONDS` | `900` | Plancher installation des cycles de collecte, borné aussi par la cadence worker. |
 | `XI_AUTONOMY_MIN_EVALUATION_SECONDS` | `600` | Plancher installation des cycles d’évaluation, borné aussi par la cadence worker. |
-| `XI_ENRICH_MAX_STRATEGY` | `never` | Plafond d’installation du nouvel enrichissement des sources (`never`, `fallback`, `always`). |
+| `XI_ENRICH_MAX_STRATEGY` | absent | Plafond d’installation de l’enrichissement des sources (`never`, `fallback`, `always`). Absent : aucun plafond, la stratégie du compte ou du ΞAgent s’applique (elle vaut `never` tant que personne ne la choisit). Valeur invalide : enrichissement désactivé (échec fermé). Voir [watch.md](watch.md#enrichissement-des-sources). |
+| `XI_ENRICH_PROVIDERS` | `page,crossref,europepmc` | Liste blanche des fournisseurs d’enrichissement ; un fournisseur absent est interdit quelle que soit la configuration. Liste vide : enrichissement désactivé. |
+| `XI_ENRICH_CONTACT` | absent | Contact technique (e-mail ou URL) transmis aux registres qui le demandent ; absent : accès anonyme. Jamais l’e-mail d’un compte. |
 | `XI_WATCH_LOG_LEVEL` | `info` | Seuil des journaux JSON du worker. |
 | `XI_INFERENCE_URL`, `XI_INFERENCE_API`, `XI_INFERENCE_MODEL`, `XI_INFERENCE_TIMEOUT_MS` | absents | Serveur d’inférence de l’installation (facultatif ; sinon instances configurées par compte). Voir [llm.md](llm.md). |
 | `XI_INFERENCE_ALLOW`, `XI_LLM_ALLOWED_HOSTS` | absents | Adresses publiques autorisées / restriction des destinations d’inférence. Jamais de repli vers un service cloud. |

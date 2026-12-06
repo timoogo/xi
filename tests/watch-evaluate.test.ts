@@ -72,8 +72,9 @@ test("inference client: only local or explicitly allowed endpoints, never a clou
   // A cloud host name resolves to public addresses: refused before any connection.
   const cloud = createLocalInference(config("https://api.openai.com"), { resolve: async () => [{ address: "104.18.6.192", family: 4 }] });
   await assert.rejects(cloud.complete(request), InferenceConfigError);
-  const rebinding = createLocalInference(config("http://mac-mini.test:11434"), { resolve: async () => [{ address: "192.168.1.20", family: 4 }, { address: "93.184.216.34", family: 4 }] });
-  await assert.rejects(rebinding.complete(request), InferenceConfigError);
+  // No local address at all (public + cloud metadata): refused. Mixed resolutions: llm-address-pinning.test.ts.
+  const noLocal = createLocalInference(config("http://mac-mini.test:11434"), { resolve: async () => [{ address: "93.184.216.34", family: 4 }, { address: "169.254.169.254", family: 4 }] });
+  await assert.rejects(noLocal.complete(request), InferenceConfigError);
   assert.equal(inferenceConfigFromEnv({}), null);
   assert.deepEqual(inferenceConfigFromEnv({ XI_INFERENCE_URL: "http://127.0.0.1:8080", XI_INFERENCE_API: "openai", XI_INFERENCE_MODEL: " qwen ", XI_INFERENCE_TIMEOUT_MS: "99999999" }), { url: "http://127.0.0.1:8080", api: "openai", defaultModel: "qwen", allow: [], timeoutMs: 600_000 });
 });

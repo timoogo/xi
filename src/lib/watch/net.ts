@@ -37,14 +37,42 @@ type Resolver = (host: string) => Promise<{ address: string; family: number }[]>
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 
 /**
+ * How a host name resolving to both accepted and refused addresses is treated:
+ * - "refuse" (public web): the whole name is refused, a public host that also maps to a private
+ *   address being a rebinding signal;
+ * - "accepted-only" (local inference): refused addresses are ignored, e.g. a dual-stack LAN host
+ *   with a private IPv4 and a global IPv6. The connection can only reach the accepted address it
+ *   is pinned to.
+ * Either way, a name without any accepted address is refused.
+ */
+export type MixedResolution = "refuse" | "accepted-only";
+
+/** The one address a request is pinned to, among the resolved ones; throws when none may be used. */
+export function pinAddress<T extends { address: string; family: number }>(addresses: readonly T[], accept: (address: string) => boolean, mixed: MixedResolution): T {
+  if (!addresses.length) throw new FetchError("network", "Nom de domaine introuvable.");
+  if (mixed === "refuse" && addresses.some(entry => !accept(entry.address))) throw new FetchError("blocked-address", "Adresse réseau non autorisée.");
+  const pinned = addresses.find(entry => accept(entry.address));
+  if (!pinned) throw new FetchError("blocked-address", "Adresse réseau non autorisée.");
+  return pinned;
+}
+
+/** A `lookup` for http(s).request that only ever answers the pinned address (no second resolution). */
+export function pinnedLookup(pinned: { address: string; family: number }): LookupFunction {
+  return ((_host: string, options: { all?: boolean }, callback: (...args: unknown[]) => void) => {
+    if (options?.all) callback(null, [{ address: pinned.address, family: pinned.family }]);
+    else callback(null, pinned.address, pinned.family);
+  }) as unknown as LookupFunction;
+}
+
+/**
  * GET with SSRF protection: http(s) only, no credentials, default ports, every resolved address
  * public; the connection is pinned to the checked address (no DNS rebinding) and each redirect
- * is checked again, without HTTPS → HTTP downgrade. Size is limited after decompression; one
- * deadline covers all hops. Error statuses return without a body.
+ * is resolved, checked and pinned again, without HTTPS → HTTP downgrade. Size is limited after
+ * decompression; one deadline covers all hops. Error statuses return without a body.
  * `allowAddress`, `allowAnyPort` and `resolve` let tests stand local fixture servers in for public
- * hosts; production always uses the defaults.
+ * hosts, and local inference accept local addresses; `mixed` is described with `MixedResolution`.
  */
-export function createSafeFetch({ allowAddress = isPublicAddress, allowAnyPort = false, resolve = (host: string) => dnsLookup(host, { all: true, verbatim: true }) }: { allowAddress?: (address: string) => boolean; allowAnyPort?: boolean; resolve?: Resolver } = {}): Fetcher {
+export function createSafeFetch({ allowAddress = isPublicAddress, allowAnyPort = false, mixed = "refuse", resolve = (host: string) => dnsLookup(host, { all: true, verbatim: true }) }: { allowAddress?: (address: string) => boolean; allowAnyPort?: boolean; mixed?: MixedResolution; resolve?: Resolver } = {}): Fetcher {
   function target(raw: string) {
     let url: URL;
     try { url = new URL(raw); } catch { throw new FetchError("blocked-url", "URL invalide."); }
@@ -56,13 +84,7 @@ export function createSafeFetch({ allowAddress = isPublicAddress, allowAnyPort =
   async function once(url: URL, headers: Record<string, string>, maxBytes: number, deadline: number, method: "GET" | "POST", body?: string): Promise<FetchResponse> {
     const hostname = url.hostname.replace(/^\[|\]$/g, "");
     const addresses = isIP(hostname) ? [{ address: hostname, family: isIP(hostname) }] : await resolve(hostname).catch(() => { throw new FetchError("network", "Nom de domaine introuvable."); });
-    if (!addresses.length) throw new FetchError("network", "Nom de domaine introuvable.");
-    if (addresses.some(entry => !allowAddress(entry.address))) throw new FetchError("blocked-address", "Adresse réseau non autorisée.");
-    const pinned = addresses[0];
-    const lookup = ((_host: string, options: { all?: boolean }, callback: (...args: unknown[]) => void) => {
-      if (options?.all) callback(null, [{ address: pinned.address, family: pinned.family }]);
-      else callback(null, pinned.address, pinned.family);
-    }) as unknown as LookupFunction;
+    const lookup = pinnedLookup(pinAddress(addresses, allowAddress, mixed));
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new FetchError("timeout", "Délai dépassé.");
     return new Promise((resolvePromise, rejectPromise) => {
