@@ -16,6 +16,13 @@ import { enrichmentRecord, linkItem, migrateEnrichment, saveEnrichmentRecord, ty
 import type { EnrichedField, ProviderId, ProviderOutcome, Target } from "./types";
 
 const DAY = 86_400_000, RECENT = 72 * 3_600_000, MAX_ATTEMPTS = 3;
+/**
+ * A provider's spacing (polite fetch: 5 s or Crawl-delay per origin) shorter than this is waited for
+ * inside the task, a few times at most: deferring the job instead only resumes it at the next worker
+ * pass, about one article per pass. Longer waits (Retry-After, blocked host) still defer the job.
+ */
+const SHORT_WAIT_MS = 15_000, SHORT_WAITS = 3;
+const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const PROVIDERS = ["page", "crossref", "europepmc"] as const satisfies readonly ProviderId[];
 const allActive = (env: Record<string, string | undefined>) => {
   const raw = env.XI_ENRICH_PROVIDERS;
@@ -115,8 +122,18 @@ function wakeEvaluations(db: Database.Database, queue: JobQueue, target: Target,
   }
 }
 
-export function enrichItemHandler({ db, fetch, now = Date.now, contact = process.env.XI_ENRICH_CONTACT ?? null }: { db: Database.Database; fetch: PoliteFetch; now?: () => number; contact?: string | null }): (job: Job) => Promise<{ status: "done"; result: unknown } | { status: "wait"; until: Date; reason: string }> {
+export function enrichItemHandler({ db, fetch, now = Date.now, contact = process.env.XI_ENRICH_CONTACT ?? null, sleep = pause }: { db: Database.Database; fetch: PoliteFetch; now?: () => number; contact?: string | null; sleep?: (ms: number) => Promise<void> }): (job: Job) => Promise<{ status: "done"; result: unknown } | { status: "wait"; until: Date; reason: string }> {
   const queue = createJobQueue(db, now);
+  /** Retries after a short spacing wait; the polite fetch checks the origin's slot again each time. */
+  async function politely<T>(work: () => Promise<T>): Promise<T> {
+    for (let waits = 0; ; waits++) {
+      try { return await work(); } catch (error) {
+        const wait = error instanceof FetchError && error.code === "throttled" && error.retryAt !== null ? error.retryAt - now() : Infinity;
+        if (waits >= SHORT_WAITS || wait > SHORT_WAIT_MS) throw error;
+        await sleep(Math.max(0, wait));
+      }
+    }
+  }
   return async job => {
     migrateEnrichment(db);
     const payload = job.payload as { target?: Target; providers?: ProviderId[] };
@@ -181,7 +198,7 @@ export function enrichItemHandler({ db, fetch, now = Date.now, contact = process
           return "continue";
         }
         try {
-          const outcome = await provider.enrich(step, { fetch, contact, now });
+          const outcome = await politely(() => provider.enrich(step, { fetch, contact, now }));
           const attempts = (cached?.attempts ?? 0) + 1;
           const record = saveOutcome(db, step, providerId, provider.version, outcome, attempts, now());
           outcomes.push({ provider: providerId, record });

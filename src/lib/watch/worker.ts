@@ -7,7 +7,7 @@ import type { AccountStore } from "../accounts/store";
 import type { PublicationStore } from "../publications/store";
 import { createJobQueue, retryDelay, PRIORITY, type ConcurrencyLimit, type Job, type JobQueue } from "./jobs";
 import { DIFFUSION_KIND, SYSTEM_TASK_KIND } from "./orchestrator";
-import { activeGrants, admit, attemptEstimates, catchUp, classifyError, drainLimits, finishRun, globalRetentionDays, INFERENCE_KINDS, jobAgent, jobTrigger, OUTAGE_MS, purgeRuns, startRun, type Admission } from "./orchestrator";
+import { activeGrants, admit, attemptEstimates, catchUp, classifyError, drainLimits, finishRun, globalRetentionDays, INFERENCE_KINDS, jobAgent, jobTrigger, OUTAGE_MS, purgeRuns, reconcileRuns, startRun, type Admission } from "./orchestrator";
 import { withSteps } from "./steps";
 import { agentSchedule, publishOpen, watchOpen } from "../xiagents/schedule";
 export { PRIORITY };
@@ -329,10 +329,12 @@ export async function tick({ db, accounts, sources, handlers, enrichment, review
   // What this pass published or withdrew (alerts, windows) leaves the queue now, not at the next pass.
   if (handlers["publication-window"] || diffusion) syncEditorialQueue(db, clock());
   const purged = queue.purge(30 * 86_400_000);
+  // After the queue purge, which can leave an attempt without its job.
+  const reconciledRuns = reconcileRuns(db, clock());
   const purgedEnrichment = purgeEnrichment(db, clock());
   const purgedItems = sources ? purgeItems(db, clock()) + purgeCandidates(db, clock()) + purgeDecisions(db, clock()) : 0;
   const purgedRuns = purgeRuns(db, agents, clock(), retentionDays);
-  const summary = { planned, ...drained, resumed: resumed.length, caughtUp, purged, purgedEnrichment, purgedItems, purgedRuns, queue: queue.counts() };
+  const summary = { planned, ...drained, resumed: resumed.length, caughtUp, purged, purgedEnrichment, purgedItems, purgedRuns, reconciledRuns, queue: queue.counts() };
   recordWorker(db, { at: clock(), summary });
   emit(observer, { event: "worker.end", ...drained, durationMs: Math.round(performance.now() - startedAt) });
   return summary;
