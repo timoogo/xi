@@ -842,6 +842,23 @@ passes concurrentes ne prennent jamais la même tâche.
   faute de temps. Si elle dépasse pourtant une passe entière, l’arrêt compte comme
   une tentative échouée : après sa dernière tentative, elle échoue visiblement
   (« plus longue que la durée maximale d’une passe ») au lieu de boucler.
+- Une tâche reprise est prise selon le tour de son ΞAgent, comme les autres : la
+  prise compte comme un tour de cet agent, et les tours alternent entre agents.
+  Les tâches longues d’un agent retardent les autres d’une passe au plus.
+- Durées distinctes : `XI_WATCH_PASS_SECONDS` borne l’exécution des tâches.
+  L’arrêt des tâches encore en cours s’y ajoute (annulation immédiate des appels
+  au modèle, au plus 15 s d’attente), puis le nettoyage de fin de passe. Le
+  résumé de chaque passe donne `timing` : `planMs`, `drainMs` (dont `stopMs`) et
+  `cleanupMs`. L’intervalle du minuteur doit couvrir le tout (480 s + 15 s + le
+  nettoyage, sous les 10 minutes par défaut).
+- Une tâche encore active 15 s après la demande d’arrêt (`unsettled`) n’est pas
+  rendue à la file : elle reste sous bail jusqu’à son expiration, et la fin du
+  processus l’arrête.
+- Un arrêt du processus (`systemctl stop`, SIGTERM, Ctrl-C) arrête les tâches de
+  la même façon, sans consommer de tentative ; un second signal quitte aussitôt.
+  Après un arrêt brutal (SIGKILL, coupure de courant), la tâche est reprise à
+  l’expiration de son bail (5 min) par une nouvelle tentative, à partir de ses
+  étapes validées ; la tentative coupée est marquée « interrompue ».
 
 ## Vérification
 

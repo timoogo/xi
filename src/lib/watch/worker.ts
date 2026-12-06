@@ -32,7 +32,11 @@ import { purgeEnrichment } from "./enrichment/store";
 export type HandlerResult = { status: "done"; result?: unknown } | { status: "wait"; until: Date; reason: string; ready?: () => boolean };
 export type Handler = (job: Job) => Promise<HandlerResult>;
 const SLOW_INDEX_MS = 2_000;
-export type DrainSummary = { done: number; waiting: number; retried: number; failed: number; lost: number; interrupted: number; deferred: number };
+/**
+ * `unsettled`: stopped tasks still running SETTLE_MS after the stop (left under lease). `stopMs`: the longest
+ * time a stopped task took to really stop, after the end of the pass or the shutdown: beyond the pass itself.
+ */
+export type DrainSummary = { done: number; waiting: number; retried: number; failed: number; lost: number; interrupted: number; deferred: number; unsettled: number; stopMs: number };
 
 /** Orchestration hooks of a drain: start admission, interruption deadline, history and owners. */
 export type DrainControl = {
@@ -46,10 +50,10 @@ export type DrainControl = {
 class Interrupted extends Error { constructor(readonly until: number, message: string, readonly cut = false) { super(message); } }
 /** How long a stopped task may take to really stop (its cancelled requests reject at once) before the queue moves on. */
 const SETTLE_MS = 15_000;
-const settled = (work: Promise<unknown>) => new Promise<void>(resolve => {
-  const timer = setTimeout(resolve, SETTLE_MS);
+const settled = (work: Promise<unknown>) => new Promise<boolean>(resolve => {
+  const timer = setTimeout(() => resolve(false), SETTLE_MS);
   timer.unref();
-  work.then(() => { clearTimeout(timer); resolve(); }, () => { clearTimeout(timer); resolve(); });
+  work.then(() => { clearTimeout(timer); resolve(true); }, () => { clearTimeout(timer); resolve(true); });
 });
 
 /**
@@ -72,11 +76,15 @@ const settled = (work: Promise<unknown>) => new Promise<void>(resolve => {
  *   instead of being pushed back forever.
  * The first claim of each lane is made with the whole pass ahead and never filtered by estimate.
  */
-export async function drainJobs({ queue, handlers, leaseMs = 5 * 60_000, maxJobs = 50, deadline = Infinity, passEnd, clock = Date.now, concurrency = 1, limits = [], control, observer }: {
+export async function drainJobs({ queue, handlers, leaseMs = 5 * 60_000, maxJobs = 50, deadline = Infinity, passEnd, shutdown, clock = Date.now, concurrency = 1, limits = [], control, observer }: {
   queue: JobQueue; handlers: Record<string, Handler>; leaseMs?: number; maxJobs?: number; deadline?: number; passEnd?: number; clock?: () => number;
+  /** Aborted when the worker process is asked to stop (SIGTERM, SIGINT): running tasks are stopped as at the end of the pass, never failed. */
+  shutdown?: AbortSignal;
   concurrency?: number; limits?: readonly ConcurrencyLimit[]; control?: DrainControl; observer?: WatchObserver;
 }): Promise<DrainSummary> {
-  const summary: DrainSummary = { done: 0, waiting: 0, retried: 0, failed: 0, lost: 0, interrupted: 0, deferred: 0 };
+  const summary: DrainSummary = { done: 0, waiting: 0, retried: 0, failed: 0, lost: 0, interrupted: 0, deferred: 0, unsettled: 0, stopMs: 0 };
+  /** When running tasks were asked to stop (end of pass or shutdown), to measure how long stopping took. */
+  let stopAskedAt: number | null = null;
   let started = 0;
   const kinds = Object.keys(handlers);
   const estimates = passEnd !== undefined && control ? attemptEstimates(control.db, kinds) : new Map<string, number>();
@@ -116,13 +124,20 @@ export async function drainJobs({ queue, handlers, leaseMs = 5 * 60_000, maxJobs
         const timer = admission?.allowed && admission.deadline !== null ? setTimeout(() => stop(new Interrupted(admission.deadline!, "Fin de plage de veille et tolérance dépassées : tâche interrompue proprement, reprise à la prochaine ouverture.")), Math.max(0, admission.deadline - clock())) : null;
         timer?.unref();
         const segmentStart = clock();
-        const cutTimer = passEnd !== undefined ? setTimeout(() => stop(new Interrupted(clock(), "Fin de la passe du worker : tâche interrompue proprement, reprise au début d’une prochaine passe à partir des étapes validées.", true)), Math.max(0, passEnd - clock())) : null;
+        const cut = (message: string) => { stopAskedAt ??= clock(); stop(new Interrupted(clock(), message, true)); };
+        const cutTimer = passEnd !== undefined ? setTimeout(() => cut("Fin de la passe du worker : tâche interrompue proprement, reprise au début d’une prochaine passe à partir des étapes validées."), Math.max(0, passEnd - clock())) : null;
         cutTimer?.unref();
-        let applied: boolean;
-        let outcome: keyof DrainSummary;
+        // A stop requested for the process is not the task's fault: stopped like a cut, never counted as an attempt.
+        let shutDown = false;
+        const onShutdown = () => { shutDown = true; cut("Arrêt du worker demandé : tâche interrompue proprement, reprise au début d’une prochaine passe à partir des étapes validées."); };
+        if (shutdown?.aborted) onShutdown(); else shutdown?.addEventListener("abort", onShutdown, { once: true });
+        let applied = false;
+        let outcome = "lost" as keyof DrainSummary;
         // Codes only on task.end (type, code, kind, cause): a handler's message may carry private text.
         let failure: Pick<ReturnType<typeof diagnoseError>, "errorType" | "errorCode" | "errorKind" | "cause"> | undefined;
         let work: Promise<unknown> = Promise.resolve();
+        /** True while a stopped task that did not stop in time keeps its lease. */
+        let leased = false;
         try {
           const running = Promise.resolve().then(() => runId ? withSteps(control!.db, runId, job.attempts, clock, () => handlers[job.kind](job)) : handlers[job.kind](job));
           running.catch(() => {});
@@ -133,37 +148,49 @@ export async function drainJobs({ queue, handlers, leaseMs = 5 * 60_000, maxJobs
           else { applied = queue.complete(job, result.result ?? null); outcome = "done"; record("done", { result: result.result ?? null, log: "Terminée." }); }
         } catch (error) {
           // Nothing is written for a stopped task until it has really stopped: no late write after its job moved on.
-          if (error instanceof Interrupted) await settled(work);
-          if (error instanceof Interrupted && error.cut && wholePass && !(runId && inferenceProgress(control!.db, runId, segmentStart))) {
-            // Longer than a whole pass: a failed attempt, so it cannot be pushed back forever; still first at the next pass.
-            const final = job.attempts >= job.maxAttempts;
-            const message = "Tâche plus longue que la durée maximale d’une passe du worker : aucune étape validée en disposant de toute la passe.";
-            failure = { errorType: "Interrupted", errorCode: "pass-exceeded", errorKind: "timeout", cause: "pass-exceeded" };
-            applied = queue.fail(job, new Error(message), { fullPass: true }); outcome = final ? "failed" : "retried";
-            record(final ? "failed" : "retrying", { error: message, log: final ? `Échec définitif après la dernière tentative : ${message}` : `${message} Nouvel essai au début d’une prochaine passe, à partir des étapes validées.` });
-          } else if (error instanceof Interrupted && error.cut) {
-            applied = queue.wait(job, clock(), error.message, undefined, { fullPass: true }); outcome = "interrupted";
-            record("interrupted", { log: error.message });
-          } else if (error instanceof Interrupted) {
-            // Resumes at the next opening (the admission then decides), without consuming an attempt.
-            applied = queue.wait(job, Math.max(clock() + 60_000, error.until), error.message); outcome = "interrupted";
-            record("interrupted", { log: error.message });
-          } else {
-            const { errorType, errorCode, errorKind, cause } = diagnoseError(error);
-            failure = { errorType, errorCode, errorKind, cause };
-            const kind = classifyError(error);
-            if (kind === "unavailable") {
-              const until = (error as { retryAt?: number | null }).retryAt ?? clock() + 15 * 60_000;
-              applied = queue.wait(job, until, error instanceof Error ? error.message : "Service indisponible."); outcome = "waiting";
-              record("waiting", { log: `Service indisponible, nouvel essai à ${new Date(until).toISOString()} sans consommer de tentative.` });
+          const stopped = error instanceof Interrupted ? await settled(work) : true;
+          if (error instanceof Interrupted && stopAskedAt !== null) summary.stopMs = Math.max(summary.stopMs, clock() - stopAskedAt);
+          // The outcome is written once the task has really stopped.
+          const conclude = () => {
+            if (error instanceof Interrupted && error.cut && wholePass && !shutDown && !(runId && inferenceProgress(control!.db, runId, segmentStart))) {
+              // Longer than a whole pass: a failed attempt, so it cannot be pushed back forever; still first at the next pass.
+              const final = job.attempts >= job.maxAttempts;
+              const message = "Tâche plus longue que la durée maximale d’une passe du worker : aucune étape validée en disposant de toute la passe.";
+              failure = { errorType: "Interrupted", errorCode: "pass-exceeded", errorKind: "timeout", cause: "pass-exceeded" };
+              applied = queue.fail(job, new Error(message), { fullPass: true }); outcome = final ? "failed" : "retried";
+              record(final ? "failed" : "retrying", { error: message, log: final ? `Échec définitif après la dernière tentative : ${message}` : `${message} Nouvel essai au début d’une prochaine passe, à partir des étapes validées.` });
+            } else if (error instanceof Interrupted && error.cut) {
+              applied = queue.wait(job, clock(), error.message, undefined, { fullPass: true }); outcome = "interrupted";
+              record("interrupted", { log: error.message });
+            } else if (error instanceof Interrupted) {
+              // Resumes at the next opening (the admission then decides), without consuming an attempt.
+              applied = queue.wait(job, Math.max(clock() + 60_000, error.until), error.message); outcome = "interrupted";
+              record("interrupted", { log: error.message });
             } else {
-              const final = kind === "permanent" || job.attempts >= job.maxAttempts;
-              applied = queue.fail(job, error, { permanent: kind === "permanent" }); outcome = final ? "failed" : "retried";
-              const message = (error instanceof Error ? `${error.name}: ${error.message}` : String(error)).slice(0, 500);
-              record(final ? "failed" : "retrying", { error: message, log: final ? `Échec définitif${kind === "permanent" ? " (erreur permanente, non réessayée)" : " après la dernière tentative"} : ${message}` : `Échec, nouvel essai dans ${Math.round(retryDelay(job.attempts) / 60_000)} min : ${message}` });
+              const { errorType, errorCode, errorKind, cause } = diagnoseError(error);
+              failure = { errorType, errorCode, errorKind, cause };
+              const kind = classifyError(error);
+              if (kind === "unavailable") {
+                const until = (error as { retryAt?: number | null }).retryAt ?? clock() + 15 * 60_000;
+                applied = queue.wait(job, until, error instanceof Error ? error.message : "Service indisponible."); outcome = "waiting";
+                record("waiting", { log: `Service indisponible, nouvel essai à ${new Date(until).toISOString()} sans consommer de tentative.` });
+              } else {
+                const final = kind === "permanent" || job.attempts >= job.maxAttempts;
+                applied = queue.fail(job, error, { permanent: kind === "permanent" }); outcome = final ? "failed" : "retried";
+                const message = (error instanceof Error ? `${error.name}: ${error.message}` : String(error)).slice(0, 500);
+                record(final ? "failed" : "retrying", { error: message, log: final ? `Échec définitif${kind === "permanent" ? " (erreur permanente, non réessayée)" : " après la dernière tentative"} : ${message}` : `Échec, nouvel essai dans ${Math.round(retryDelay(job.attempts) / 60_000)} min : ${message}` });
+              }
             }
+          };
+          if (stopped) conclude();
+          else {
+            // Still running SETTLE_MS after the stop: its job stays leased (renewed) while it runs, never handed to
+            // another run that could write at the same time, and the outcome is written when it really stops. A
+            // worker process ends with its pass, which stops it for good (its lease then expires).
+            applied = true; outcome = "unsettled"; leased = true;
+            void work.finally(() => { clearInterval(renew); conclude(); }).catch(() => {});
           }
-        } finally { clearInterval(renew); if (timer) clearTimeout(timer); if (cutTimer) clearTimeout(cutTimer); }
+        } finally { if (!leased) clearInterval(renew); if (timer) clearTimeout(timer); if (cutTimer) clearTimeout(cutTimer); shutdown?.removeEventListener("abort", onShutdown); }
         if (!applied && runId) record("lost", { log: "Bail perdu : un autre processus a repris la tâche." });
         summary[applied ? outcome : "lost"]++;
         scope.emit({ event: "task.end", status: applied ? outcome : "lost", durationMs: Math.round(performance.now() - startedAt), level: outcome === "failed" ? "error" : outcome === "done" ? "info" : "warn", ...failure });
@@ -173,7 +200,7 @@ export async function drainJobs({ queue, handlers, leaseMs = 5 * 60_000, maxJobs
   }
   async function lane() {
     let wholePass = true;
-    while (started < maxJobs && clock() < deadline && (passEnd === undefined || clock() < passEnd)) {
+    while (started < maxJobs && clock() < deadline && (passEnd === undefined || clock() < passEnd) && !shutdown?.aborted) {
       const remaining = passEnd === undefined ? Infinity : passEnd - clock();
       const fitting = wholePass ? kinds : kinds.filter(kind => (estimates.get(kind) ?? 0) <= remaining);
       const job = queue.claim(fitting, leaseMs, limits, { fullPass: wholePass });
@@ -259,7 +286,7 @@ export function drainControl(db: Database.Database, accounts: AccountStore, init
  *    server starts them at once, a pass resumes those interrupted by a crash or a busy model);
  * 5. purges (finished jobs, collected items, execution logs by retention).
  */
-export async function tick({ db, accounts, sources, handlers, enrichment, reviews, canEvaluate = () => false, now = () => new Date(), deadline, passEnd, concurrency = 1, inferenceConcurrency = 1, retentionDays = globalRetentionDays(), observer }: {
+export async function tick({ db, accounts, sources, handlers, enrichment, reviews, canEvaluate = () => false, now = () => new Date(), deadline, passEnd, shutdown, concurrency = 1, inferenceConcurrency = 1, retentionDays = globalRetentionDays(), observer }: {
   db: Database.Database; accounts: AccountStore; sources?: SourceStore; handlers: Record<string, Handler>;
   /** Topic discovery (topics/discovery.ts): plans enrichment of public publications; its handler is in `handlers`. */
   enrichment?: { plan(queue: JobQueue, at: number): Promise<number> };
@@ -269,6 +296,8 @@ export async function tick({ db, accounts, sources, handlers, enrichment, review
   canEvaluate?: (agent: WatchAgent) => boolean; now?: () => Date; deadline?: number;
   /** When the pass must be over: tasks still running then are stopped and resumed later (see `drainJobs`). */
   passEnd?: number;
+  /** Aborted on a stop request for the process: tasks are stopped as at the end of the pass (see `drainJobs`). */
+  shutdown?: AbortSignal;
   /** Jobs run at once by this pass, and inference jobs at once across processes. */
   concurrency?: number; inferenceConcurrency?: number; retentionDays?: number; observer?: WatchObserver;
 }) {
@@ -328,7 +357,9 @@ export async function tick({ db, accounts, sources, handlers, enrichment, review
   }
 
   const control = drainControl(db, accounts, agents, clock);
-  const drained = await drainJobs({ queue, handlers, deadline, passEnd, clock, concurrency, limits: drainLimits(inferenceConcurrency), control, observer });
+  const drainStart = performance.now();
+  const drained = await drainJobs({ queue, handlers, deadline, passEnd, shutdown, clock, concurrency, limits: drainLimits(inferenceConcurrency), control, observer });
+  const cleanupStart = performance.now();
   // What this pass published or withdrew (alerts, windows) leaves the queue now, not at the next pass.
   if (handlers["publication-window"] || diffusion) syncEditorialQueue(db, clock());
   const purged = queue.purge(30 * 86_400_000);
@@ -337,7 +368,12 @@ export async function tick({ db, accounts, sources, handlers, enrichment, review
   const purgedEnrichment = purgeEnrichment(db, clock());
   const purgedItems = sources ? purgeItems(db, clock()) + purgeCandidates(db, clock()) + purgeDecisions(db, clock()) : 0;
   const purgedRuns = purgeRuns(db, agents, clock(), retentionDays);
-  const summary = { planned, ...drained, resumed: resumed.length, caughtUp, purged, purgedEnrichment, purgedItems, purgedRuns, reconciledRuns, queue: queue.counts() };
+  // The pass's phases, measured separately: planning, running tasks (bounded by `passEnd`), stopping the tasks
+  // still running then (`stopMs`, included in drainMs, bounded by SETTLE_MS), and the closing housekeeping.
+  const timing = { planMs: Math.round(drainStart - startedAt), drainMs: Math.round(cleanupStart - drainStart), stopMs: drained.stopMs, cleanupMs: Math.round(performance.now() - cleanupStart) };
+  const counts: Omit<DrainSummary, "stopMs"> & { stopMs?: number } = { ...drained };
+  delete counts.stopMs;
+  const summary = { planned, ...counts, resumed: resumed.length, caughtUp, purged, purgedEnrichment, purgedItems, purgedRuns, reconciledRuns, queue: queue.counts(), timing };
   recordWorker(db, { at: clock(), summary });
   emit(observer, { event: "worker.end", ...drained, durationMs: Math.round(performance.now() - startedAt) });
   return summary;

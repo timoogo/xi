@@ -1,3 +1,4 @@
+import { taskSleep } from "../src/lib/watch/events";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -134,7 +135,8 @@ test("drain: end of window interrupts cleanly; permanent errors are final; trans
   const owner = async () => "alice";
   queue.enqueue({ kind: "evaluate-story", key: "slow", payload: { agentId: "a1" } });
   const summary = await drainJobs({
-    queue, handlers: { "evaluate-story": () => new Promise(() => {}) },
+    // A task that ends as soon as it is stopped (its model call cancelled).
+    queue, handlers: { "evaluate-story": async () => { await taskSleep(60_000); return { status: "done" }; } },
     control: { db, owner, admit: async () => ({ allowed: true, deadline: Date.now() + 50, trigger: "calendar" }) },
   });
   assert.equal(summary.interrupted, 1);

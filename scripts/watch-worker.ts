@@ -111,7 +111,13 @@ async function main() {
     // running are stopped then (their inference call cancelled) and resumed at a later pass from their validated stages.
     const passSeconds = Number(process.env.XI_WATCH_PASS_SECONDS);
     const passEnd = Date.now() + (Number.isInteger(passSeconds) && passSeconds >= 60 && passSeconds <= 3_600 ? passSeconds : 480) * 1_000;
-    console.log(JSON.stringify(await tick({ db, accounts, sources, handlers, enrichment: discovery, reviews, canEvaluate, now, observer: event => logger({ ...event, ...(event.event === "worker.start" ? settings : {}) }), deadline: passEnd, passEnd, concurrency: positive(process.env.XI_WATCH_CONCURRENCY, 2), inferenceConcurrency })));
+    // A stop request (systemd stop, Ctrl-C) ends the pass early the same way: running tasks stopped, their model
+    // calls cancelled, resumed later from their validated stages; a second request exits at once.
+    const shutdown = new AbortController();
+    const onSignal = () => { if (shutdown.signal.aborted) process.exit(130); shutdown.abort(); };
+    process.on("SIGTERM", onSignal);
+    process.on("SIGINT", onSignal);
+    console.log(JSON.stringify(await tick({ db, accounts, sources, handlers, enrichment: discovery, reviews, canEvaluate, now, observer: event => logger({ ...event, ...(event.event === "worker.start" ? settings : {}) }), deadline: passEnd, passEnd, shutdown: shutdown.signal, concurrency: positive(process.env.XI_WATCH_CONCURRENCY, 2), inferenceConcurrency })));
   } finally {
     db.close();
   }

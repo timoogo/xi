@@ -94,14 +94,19 @@ test("task deadline stops inference heartbeats even when the client resolves lat
     const observed = observeBinding(binding(() => new Promise<string>(yes => { resolve = yes; })));
     assert.ok(observed.ok);
     const summary = await drainJobs({ queue, observer: event => events.push(event), control: { db, owner: async () => null, admit: async () => ({ allowed: true, deadline: Date.now() + 10, trigger: "calendar" }) }, handlers: { [job.kind]: async () => { await observed.inference.complete({ model: "qwen3:8b", system: "PRIVATE", prompt: "PRIVATE" }); return { status: "done" }; } } });
-    assert.equal(summary.interrupted, 1);
-    assert.equal(queue.get("interrupt")?.attempts, 0);
+    // This fake client ignores cancellation: the task is not stopped 15 s later, so its job stays leased
+    // (never handed to another run meanwhile) until it really ends.
+    assert.equal(summary.unsettled, 1);
+    assert.equal(queue.get("interrupt")?.state, "running");
     assert.equal(events.find(event => event.event === "llm.end")?.status, "interrupted");
     const count = events.length;
     t.mock.timers.tick(90_000);
     resolve("PRIVATE");
     await new Promise<void>(yes => setImmediate(yes));
     assert.equal(events.length, count);
+    // Then the interruption is applied as usual: no attempt consumed.
+    assert.equal(queue.get("interrupt")?.state, "pending");
+    assert.equal(queue.get("interrupt")?.attempts, 0);
   } finally { clearTimeout(keepAlive); db.close(); }
 });
 

@@ -219,3 +219,126 @@ test("a task that progresses (an inference step validated) is never failed for i
   await drainJobs({ queue: s.queue, handlers, control: s.control, passEnd: Date.now() + 250 });
   assert.equal(s.job("stages").state, "done");
 });
+
+test("the priority of cut tasks does not starve other agents: each pass still serves them in turn", async t => {
+  const s = setup();
+  const ollama = await slowOllama(t, 150);
+  assert.ok(ollama.binding.ok);
+  const binding = ollama.binding;
+  // Agent A: long tasks of two model stages (150 ms each), longer than a 250 ms pass. Agent B: quick tasks.
+  const validated = new Map<string, Set<string>>();
+  const served: { pass: number; agent: string }[] = [];
+  let pass = 0;
+  const handlers: Record<string, Handler> = {
+    long: async job => {
+      served.push({ pass, agent: "A" });
+      const done = validated.get(job.key) ?? new Set<string>();
+      validated.set(job.key, done);
+      for (const stage of ["relevance", "extraction"] as const) {
+        if (done.has(stage)) continue;
+        await step(stage, stage, () => binding.inference.complete({ model: "qwen3:1.7b", system: "s", prompt: "p", stage }));
+        done.add(stage);
+      }
+      return { status: "done" };
+    },
+    quick: async () => { served.push({ pass, agent: "B" }); await sleep(10); return { status: "done" }; },
+  };
+  const enqueue = (kind: string, key: string, agentId: string) => s.queue.enqueue({ kind, key, payload: { agentId }, owner: "alice", runAfter: Date.now(), maxAttempts: 3 });
+  for (let i = 0; i < 4; i++) enqueue("long", `long-${i}`, "agent-a");
+  for (let i = 0; i < 4; i++) enqueue("quick", `quick-${i}`, "agent-b");
+  for (pass = 1; pass <= 8 && s.db.prepare("SELECT count(*) FROM watch_job WHERE state != 'done'").pluck().get() as number > 0; pass++) {
+    await drainJobs({ queue: s.queue, handlers, control: s.control, passEnd: Date.now() + 250 });
+  }
+  const bPasses = served.filter(item => item.agent === "B").map(item => item.pass);
+  // Turns alternate between agents, and a cut task's claim counts as its agent's turn: A's long tasks, each
+  // needing more than a pass, delay B by one pass at most, however large A's backlog.
+  assert.equal(bPasses.length, 4);
+  assert.ok(bPasses[0] <= 2 && bPasses.every((at, i) => i === 0 || at - bPasses[i - 1] <= 2), `B served at passes ${bPasses}`);
+  assert.equal(s.db.prepare("SELECT count(*) FROM watch_job WHERE state != 'done'").pluck().get(), 0, "A's long tasks all finish too");
+  assert.equal(s.db.prepare("SELECT max(attempts) FROM watch_job").pluck().get(), 1, "no attempt lost to the cuts");
+});
+
+test("among cut tasks of several agents, fairness still decides who goes first", () => {
+  const s = setup();
+  const enqueue = (key: string, agentId: string) => s.queue.enqueue({ kind: "long", key, payload: { agentId }, owner: "alice", runAfter: Date.now(), maxAttempts: 3 });
+  enqueue("a-1", "agent-a");
+  enqueue("a-2", "agent-a");
+  enqueue("b-1", "agent-b");
+  const first = s.queue.claim(["long"], 60_000)!;
+  const second = s.queue.claim(["long"], 60_000)!;
+  assert.deepEqual([first.key, second.key], ["a-1", "b-1"], "round robin between agents");
+  for (const job of [first, second]) assert.ok(s.queue.wait(job, Date.now(), "cut", undefined, { fullPass: true }));
+  // Both cut: the least recently served agent (A) goes first, then B, and only then A's other job.
+  assert.equal(s.queue.claim(["long"], 60_000)?.key, "a-1");
+  assert.equal(s.queue.claim(["long"], 60_000)?.key, "b-1");
+  assert.equal(s.queue.claim(["long"], 60_000)?.key, "a-2", "unflagged jobs once the cut ones are claimed");
+});
+
+test("a stop request for the worker process stops running tasks without consuming an attempt, even with the whole pass", async t => {
+  const s = setup();
+  const ollama = await slowOllama(t, 5_000);
+  assert.ok(ollama.binding.ok);
+  const binding = ollama.binding;
+  const handlers: Record<string, Handler> = { infer: async () => { await step("relevance", "Pertinence", () => binding.inference.complete({ model: "qwen3:1.7b", system: "s", prompt: "p", stage: "relevance" })); return { status: "done" }; } };
+  s.enqueue("infer", "infer", undefined, 1);
+  s.enqueue("infer", "later", undefined, 1);
+  const shutdown = new AbortController();
+  setTimeout(() => shutdown.abort(), 200);
+  const started = Date.now();
+  const summary = await drainJobs({ queue: s.queue, handlers, control: s.control, passEnd: Date.now() + 60_000, shutdown: shutdown.signal });
+  assert.ok(Date.now() - started < 1_500);
+  assert.equal(summary.interrupted, 1);
+  assert.ok(summary.stopMs < 1_000, `stopping took ${summary.stopMs} ms`);
+  await sleep(50);
+  assert.equal(ollama.calls[0].closedEarly, true);
+  assert.equal(ollama.calls.length, 1, "nothing else started after the stop request");
+  const job = s.job("infer");
+  assert.deepEqual([job.state, job.attempts, job.fullPass], ["pending", 0, true]);
+  assert.equal(s.job("later").attempts, 0);
+});
+
+test("after a crash of the worker process, the task resumes from its validated stages in a new process", async t => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(join(tmpdir(), "xi-restart-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "xi.sqlite");
+  // Validated stages are persisted with the task's data (as evaluation stages are), not in the process.
+  const open = () => {
+    const db = new Database(file);
+    db.exec("CREATE TABLE IF NOT EXISTS stage (job TEXT, name TEXT, PRIMARY KEY (job, name))");
+    migrateRunSteps(db);
+    const queue = createJobQueue(db);
+    const control: DrainControl = { db, admit: async () => ({ allowed: true, deadline: null, trigger: "calendar" }), owner: async () => "alice" };
+    return { db, queue, control };
+  };
+  const ran: string[] = [];
+  const handler = (db: Database.Database, crashAfter?: string): Handler => async job => {
+    for (const name of ["relevance", "extraction", "verification"]) {
+      if (db.prepare("SELECT 1 FROM stage WHERE job = ? AND name = ?").get(job.id, name)) continue;
+      ran.push(name);
+      await sleep(20);
+      db.prepare("INSERT INTO stage VALUES (?, ?)").run(job.id, name);
+      if (name === crashAfter) await new Promise(() => {}); // the process dies here: nothing else happens
+    }
+    return { status: "done" };
+  };
+  // Process 1: relevance validated, then the process is killed (SIGKILL: no handler, no write, lease left).
+  const p1 = open();
+  p1.queue.enqueue({ kind: "evaluate", key: "story", payload: { agentId: "agent" }, owner: "alice", runAfter: Date.now(), maxAttempts: 3 });
+  void drainJobs({ queue: p1.queue, handlers: { evaluate: handler(p1.db, "relevance") }, control: p1.control, leaseMs: 300 });
+  await sleep(150);
+  assert.equal(p1.queue.get("story")!.state, "running");
+  p1.db.close();
+  // Process 2, after the lease expired: the task resumes after relevance, under a new attempt.
+  await sleep(300);
+  const p2 = open();
+  t.after(() => p2.db.close());
+  await drainJobs({ queue: p2.queue, handlers: { evaluate: handler(p2.db) }, control: p2.control });
+  assert.deepEqual(ran, ["relevance", "extraction", "verification"], "relevance is not redone");
+  const job = p2.queue.get("story")!;
+  assert.deepEqual([job.state, job.attempts], ["done", 2]);
+  const runs = p2.db.prepare("SELECT status FROM xiagent_run WHERE job_id = ? ORDER BY attempt").pluck().all(job.id);
+  assert.deepEqual(runs, ["interrupted", "done"], "the killed attempt is recorded as interrupted, not lost");
+});
