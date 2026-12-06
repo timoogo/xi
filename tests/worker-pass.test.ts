@@ -112,6 +112,7 @@ test("a cut task is claimed first at the next pass, with the whole pass, and res
   await drainJobs({ queue: s.queue, handlers, control: s.control, passEnd: Date.now() + 1_000 });
   assert.deepEqual(order, ["other", "long", "other"]);
   assert.equal(s.job("long").state, "done");
+  assert.equal(s.job("long").fullPass, false, "the flag ends with the task");
   // One attempt, resumed: its row keeps the stop in its logs.
   const [run] = s.runs("long");
   assert.equal(run.status, "done");

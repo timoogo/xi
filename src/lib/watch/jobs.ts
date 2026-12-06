@@ -200,7 +200,7 @@ export function createJobQueue(db: Database.Database, now: () => number = Date.n
     return db.prepare(`UPDATE watch_job SET lease_until = @until, updated_at = @at ${held}`).run({ id: job.id, token: job.leaseToken, until: now() + leaseMs, at: now() }).changes === 1;
   }
   function complete(job: Job, result: unknown = null) {
-    return db.prepare(`UPDATE watch_job SET state = 'done', result = @result, lease_token = NULL, lease_until = NULL, updated_at = @at ${held}`)
+    return db.prepare(`UPDATE watch_job SET state = 'done', result = @result, full_pass = 0, lease_token = NULL, lease_until = NULL, updated_at = @at ${held}`)
       .run({ id: job.id, token: job.leaseToken, result: JSON.stringify(result), at: now() }).changes === 1;
   }
   /** Not a failure (e.g. inference unavailable): back to pending without consuming an attempt. */
