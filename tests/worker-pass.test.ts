@@ -277,14 +277,14 @@ test("among cut tasks of several agents, fairness still decides who goes first",
 
 test("whole passes rotate between agents: a stubborn cut task of one agent never starves the others", () => {
   const s = setup();
-  const enqueue = (key: string, agentId: string) => s.queue.enqueue({ kind: "long", key, payload: { agentId }, owner: "alice", runAfter: Date.now(), maxAttempts: 9 });
+  const enqueue = (key: string, agentId: string) => s.queue.enqueue({ kind: "evaluate-story", key, payload: { agentId }, owner: "alice", runAfter: Date.now(), maxAttempts: 9 });
   enqueue("a-1", "agent-a");
   for (const key of ["b-1", "b-2", "b-3"]) enqueue(key, "agent-b");
   // A's task is cut at the end of every pass (as the stubborn extraction on the Pi was): each pass starts with a
   // whole-pass claim, which goes to the agent least recently given a whole pass.
   const order: string[] = [];
   for (let pass = 0; pass < 5; pass++) {
-    const job = s.queue.claim(["long"], 60_000)!;
+    const job = s.queue.claim(["evaluate-story"], 60_000)!;
     order.push(job.key);
     if (job.key === "a-1") assert.ok(s.queue.wait(job, Date.now(), "cut", undefined, { fullPass: true }));
     else assert.ok(s.queue.complete(job));
@@ -294,20 +294,60 @@ test("whole passes rotate between agents: a stubborn cut task of one agent never
 
 test("the end of a pass serves other tasks, on its own turns, and never a task waiting for a whole pass", () => {
   const s = setup();
-  const enqueue = (key: string, agentId: string) => s.queue.enqueue({ kind: "long", key, payload: { agentId }, owner: "alice", runAfter: Date.now(), maxAttempts: 3 });
+  const enqueue = (key: string, agentId: string) => s.queue.enqueue({ kind: "evaluate-story", key, payload: { agentId }, owner: "alice", runAfter: Date.now(), maxAttempts: 3 });
   for (const key of ["b-1", "a-1", "a-2", "b-2"]) enqueue(key, key.startsWith("a") ? "agent-a" : "agent-b");
   // Pass 1: the whole pass goes to B (created first); at its end, A's task starts, and is cut.
-  const b1 = s.queue.claim(["long"], 60_000)!;
+  const b1 = s.queue.claim(["evaluate-story"], 60_000)!;
   assert.equal(b1.key, "b-1");
   assert.ok(s.queue.complete(b1));
-  const a1 = s.queue.claim(["long"], 60_000, [], { fullPass: false })!;
+  const a1 = s.queue.claim(["evaluate-story"], 60_000, [], { fullPass: false })!;
   assert.equal(a1.key, "a-1");
   assert.ok(s.queue.wait(a1, Date.now(), "cut", undefined, { fullPass: true }));
   // Pass 2: A has not had a whole pass yet: it gets this one, for its cut task first.
-  assert.equal(s.queue.claim(["long"], 60_000)?.key, "a-1");
+  assert.equal(s.queue.claim(["evaluate-story"], 60_000)?.key, "a-1");
   // The rest of the pass rotates on its own turns (A was served there last), never on a task needing a whole pass.
-  assert.equal(s.queue.claim(["long"], 60_000, [], { fullPass: false })?.key, "b-2");
-  assert.equal(s.queue.claim(["long"], 60_000, [], { fullPass: false })?.key, "a-2");
+  assert.equal(s.queue.claim(["evaluate-story"], 60_000, [], { fullPass: false })?.key, "b-2");
+  assert.equal(s.queue.claim(["evaluate-story"], 60_000, [], { fullPass: false })?.key, "a-2");
+});
+
+test("an agent's work outside the model never spends its turn at the model", () => {
+  const s = setup();
+  const enqueue = (kind: string, key: string, agentId: string) => s.queue.enqueue({ kind, key, payload: { agentId }, owner: "alice", runAfter: Date.now(), maxAttempts: 3 });
+  for (const key of ["a-1", "a-2"]) enqueue("evaluate-story", key, "agent-a");
+  for (const key of ["b-1", "b-2"]) enqueue("evaluate-story", key, "agent-b");
+  for (const key of ["c-1", "c-2", "c-3"]) enqueue("collect-source", key, "agent-b");
+  const take = (kinds: string[]) => { const job = s.queue.claim(kinds, 60_000, [], { fullPass: false })!; assert.ok(s.queue.complete(job)); return job.key; };
+  assert.equal(take(["evaluate-story"]), "a-1");
+  // B collects while the model is busy (as a Pi pass does): those turns are not turns at the model.
+  assert.deepEqual([take(["collect-source"]), take(["collect-source"]), take(["collect-source"])], ["c-1", "c-2", "c-3"]);
+  assert.deepEqual([take(["evaluate-story"]), take(["evaluate-story"]), take(["evaluate-story"])], ["b-1", "a-2", "b-2"]);
+});
+
+test("a task of an inference kind that does not call the model gives its turn at the model back", async t => {
+  const s = setup();
+  const ollama = await slowOllama(t, 10);
+  assert.ok(ollama.binding.ok);
+  const binding = ollama.binding;
+  const order: string[] = [];
+  const handlers: Record<string, Handler> = {
+    "evaluate-story": async job => {
+      order.push(job.key);
+      // As an evaluation stopped by its guards (no usable content) before any inference.
+      if (!job.key.endsWith("guarded")) await binding.inference.complete({ model: "qwen3:1.7b", system: "s", prompt: "p", stage: "relevance" });
+      return { status: "done" };
+    },
+  };
+  handlers.quick = async job => { order.push(job.key); return { status: "done" }; };
+  const enqueue = (key: string, agentId: string, kind = "evaluate-story") => s.queue.enqueue({ kind, key, payload: { agentId }, owner: "alice", runAfter: Date.now(), maxAttempts: 3 });
+  // B was served at the model earlier; the pass starts with other work.
+  enqueue("b-0", "agent-b");
+  assert.ok(s.queue.complete(s.queue.claim(["evaluate-story"], 60_000, [], { fullPass: false })!));
+  enqueue("quick", "agent-c", "quick"); enqueue("a-guarded", "agent-a"); enqueue("b-1", "agent-b"); enqueue("a-1", "agent-a");
+  await drainJobs({ queue: s.queue, handlers, control: s.control });
+  // Without the turn given back, B would come before A's second task.
+  assert.deepEqual(order, ["quick", "a-guarded", "a-1", "b-1"]);
+  const ledger = new Map(s.db.prepare<[], { fair_key: string; served: number }>("SELECT fair_key, served FROM watch_fairness").all().map(row => [row.fair_key, row.served]));
+  assert.deepEqual([ledger.get("llm:agent:agent-a"), ledger.get("llm:agent:agent-b")], [1, 2], "the guarded task's turn was given back");
 });
 
 test("a task that fails for good no longer waits for a whole pass", () => {

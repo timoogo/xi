@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import Database from "better-sqlite3";
-import { createJobQueue, fairKeyOf, migrateWatchJobs } from "../src/lib/watch/jobs";
+import { createJobQueue, fairKeyOf, migrateWatchJobs, PRIORITY } from "../src/lib/watch/jobs";
 import { nextJob, scoreOf, type Candidate } from "../src/lib/watch/scheduling";
 
 const candidate = (id: string, fairKey: string, owner: string | null, priority = 0, rank: number | null = null): Candidate => ({ id, kind: "evaluate-story", fairKey, owner, priority, createdAt: 1, rowid: Number(id.replace(/\D/g, "")) || 1, override: rank === null ? null : { rank, priority: null } });
@@ -71,5 +71,123 @@ test("purge removes only expired technical overrides and logs, preserving active
   assert.equal(db.prepare<[], { n: number }>("SELECT count(*) AS n FROM watch_job_override").get()!.n, 1);
   assert.equal(db.prepare<[], { n: number }>("SELECT count(*) AS n FROM watch_job_override_log").get()!.n, 0);
   assert.equal(q.get("active")?.state, "pending");
+  db.close();
+});
+
+/** Agents sharing one simulated model: each claim holds it for `costMs`, then completes. */
+function sharedModel(clock: { at: number }, db = new Database(":memory:")) {
+  const queue = createJobQueue(db, () => clock.at);
+  let seq = 0;
+  const add = (agent: string, { priority = PRIORITY.ordinary as number, createdAgo = 0 } = {}) => {
+    const key = `${agent}-${seq++}`;
+    queue.enqueue({ kind: "evaluate-story", key, payload: { agentId: agent }, owner: "alice", priority, runAfter: clock.at - createdAgo });
+    if (createdAgo) db.prepare("UPDATE watch_job SET created_at = ? WHERE key = ?").run(clock.at - createdAgo, key);
+    return key;
+  };
+  const run = (costMs: number) => {
+    const job = queue.claim(["evaluate-story"], 60 * 60_000, [], { fullPass: false });
+    if (!job) return null;
+    clock.at += costMs;
+    assert.ok(queue.complete(job));
+    return { agent: (job.payload as { agentId: string }).agentId, key: job.key };
+  };
+  return { db, queue, add, run };
+}
+
+test("fairness: an agent's old backlog never puts it ahead of an agent with fresh work", () => {
+  const clock = { at: 10 * 3_600_000 };
+  const s = sharedModel(clock);
+  for (let i = 0; i < 6; i++) s.add("old", { createdAgo: 5 * 3_600_000 });
+  for (let i = 0; i < 6; i++) s.add("fresh");
+  const order = Array.from({ length: 8 }, () => s.run(5 * 60_000)!.agent);
+  assert.deepEqual(order, ["old", "fresh", "old", "fresh", "old", "fresh", "old", "fresh"]);
+});
+
+test("fairness: ten agents share one model in turn, whatever their backlog and job length", () => {
+  const clock = { at: 10 * 3_600_000 };
+  const s = sharedModel(clock);
+  const agents = Array.from({ length: 10 }, (_, i) => `agent-${i}`);
+  // Uneven backlogs: agent-0 has 30 jobs from 8 h ago, the others 3 recent ones each.
+  agents.forEach((agent, i) => { for (let j = 0; j < (i === 0 ? 30 : 3); j++) s.add(agent, { createdAgo: i === 0 ? 8 * 3_600_000 : j * 60_000 }); });
+  const lastAccess = new Map<string, number>(), longestWait = new Map<string, number>(), turns = new Map<string, number>();
+  const start = clock.at;
+  for (let i = 0; i < 30; i++) {
+    const before = clock.at;
+    // Job length differs per agent (from 30 s to 5 min), as relevance screenings and deep analyses do.
+    const served = s.run((30 + (i % 10) * 30) * 1000)!;
+    longestWait.set(served.agent, Math.max(longestWait.get(served.agent) ?? 0, before - (lastAccess.get(served.agent) ?? start)));
+    lastAccess.set(served.agent, clock.at);
+    turns.set(served.agent, (turns.get(served.agent) ?? 0) + 1);
+  }
+  for (const agent of agents) assert.equal(turns.get(agent), 3, `${agent} had one turn in each round of ten`);
+  const cycle = Array.from({ length: 10 }, (_, i) => (30 + i * 30) * 1000).reduce((a, b) => a + b);
+  for (const agent of agents) assert.ok(longestWait.get(agent)! <= cycle, `${agent} waited at most one round of the others`);
+});
+
+test("fairness: an agent producing new work continuously neither starves the others nor its own oldest task", () => {
+  const clock = { at: 10 * 3_600_000 };
+  const s = sharedModel(clock);
+  const first = s.add("busy");
+  s.add("quiet"); s.add("quiet"); s.add("quiet");
+  const order: string[] = [];
+  for (let i = 0; i < 6; i++) { s.add("busy"); s.add("busy"); order.push(s.run(60_000)!.key); }
+  assert.equal(order.filter(key => key.startsWith("quiet")).length, 3, "the quiet agent kept its turns");
+  assert.equal(order[0], first, "within an agent, its oldest task first at equal priority");
+  // Within the busy agent, a fresh urgent stream never starves its ordinary task: aging lifts it within 30 minutes.
+  const t = sharedModel(clock);
+  const ordinary = t.add("busy");
+  let servedAt = -1;
+  for (let minute = 0; minute < 60 && servedAt < 0; minute++) {
+    t.add("busy", { priority: PRIORITY.manual });
+    if (t.run(60_000)!.key === ordinary) servedAt = minute;
+  }
+  assert.ok(servedAt >= 0 && servedAt <= 31, `ordinary task served after ${servedAt} min of manual work`);
+});
+
+test("fairness: urgent and manual work goes first, and its stream cannot keep other agents waiting for good", () => {
+  const clock = { at: 10 * 3_600_000 };
+  const s = sharedModel(clock);
+  s.add("other"); s.add("other");
+  s.add("urgent", { priority: PRIORITY.major });
+  assert.equal(s.run(60_000)!.agent, "urgent", "a major event first");
+  s.add("manual", { priority: PRIORITY.manual });
+  assert.equal(s.run(60_000)!.agent, "manual", "then manual work, ahead of ordinary work waiting as long");
+  assert.equal(s.run(60_000)!.agent, "other");
+  // A continuous stream of major events from one agent: the other agent still gets the model within about an hour.
+  const t = sharedModel(clock);
+  t.add("other");
+  t.add("urgent", { priority: PRIORITY.major });
+  assert.equal(t.run(60_000)!.agent, "urgent");
+  assert.equal(t.run(60_000)!.agent, "other", "never served: the longest wait");
+  t.add("other");
+  let waited = -1;
+  for (let minute = 1; minute <= 120 && waited < 0; minute++) {
+    t.add("urgent", { priority: PRIORITY.major });
+    if (t.run(60_000)!.agent === "other") waited = minute;
+  }
+  assert.ok(waited > 1 && waited <= 61, `other agent served after ${waited} min of major events`);
+  // Manual work of one agent likewise delays the others by about half an hour at most.
+  const m = sharedModel(clock);
+  m.add("other"); m.add("manual", { priority: PRIORITY.manual });
+  m.run(60_000); m.run(60_000);
+  m.add("other");
+  let delayed = -1;
+  for (let minute = 1; minute <= 60 && delayed < 0; minute++) {
+    m.add("manual", { priority: PRIORITY.manual });
+    if (m.run(60_000)!.agent === "other") delayed = minute;
+  }
+  assert.ok(delayed > 1 && delayed <= 31, `other agent served after ${delayed} min of manual work`);
+});
+
+test("fairness: turns survive a restart of the worker (a new queue on the same database)", () => {
+  const clock = { at: 10 * 3_600_000 };
+  const db = new Database(":memory:");
+  const before = sharedModel(clock, db);
+  for (const agent of ["a", "b", "c"]) for (let i = 0; i < 3; i++) before.add(agent);
+  const order = [before.run(60_000)!.agent, before.run(60_000)!.agent];
+  // Restart: a new process opens the same database; the ledger it reads decides the next turn.
+  const after = sharedModel(clock, db);
+  order.push(after.run(60_000)!.agent, after.run(60_000)!.agent, after.run(60_000)!.agent);
+  assert.deepEqual(order, ["a", "b", "c", "a", "b"]);
   db.close();
 });

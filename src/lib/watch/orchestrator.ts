@@ -9,6 +9,7 @@ import { InferenceConfigError, InferenceUnavailableError } from "./inference";
 import type { Job } from "./jobs";
 import { FetchError } from "./net";
 import { closeOpenSteps, migrateRunSteps, purgeOrphanSteps, resetSteps } from "./steps";
+import { INFERENCE_KINDS } from "./scheduling";
 
 /**
  * Orchestration of the ΞAgents on top of the durable queue (jobs.ts):
@@ -38,8 +39,8 @@ export const PUBLISH_KINDS = ["publication-window", "weekly-review", "publish-al
  */
 export const SYSTEM_TASK_KIND = "system-task";
 export const SYSTEM_CONCURRENCY = 1;
-/** Jobs that call the local model: they share XI_INFERENCE_CONCURRENCY across processes. */
-export const INFERENCE_KINDS = ["evaluate-story", "draft-candidate", "enrich-publication", SYSTEM_TASK_KIND] as const;
+/** Jobs that call the local model: they share XI_INFERENCE_CONCURRENCY across processes, and have their own fairness turns. */
+export { INFERENCE_KINDS } from "./scheduling";
 /** Concurrency limits of every drain: the local model, and the system agents' share of it. */
 export const drainLimits = (inferenceConcurrency: number) => [{ kinds: INFERENCE_KINDS, max: inferenceConcurrency }, { kinds: [SYSTEM_TASK_KIND], max: SYSTEM_CONCURRENCY }, { kinds: [DIFFUSION_KIND], max: 1 }, { kinds: ["enrich-item"], max: 1 }];
 /** XI_INFERENCE_CONCURRENCY (1–16, default 1): inference jobs at once, across the worker and the web server. */

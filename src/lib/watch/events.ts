@@ -63,15 +63,18 @@ export function emit(observer: WatchObserver | undefined, event: WatchEvent) {
 }
 /** `signal`: aborted when the worker stops the task; inference calls made inside it are cancelled. */
 /** `restFits`: whether the rest of the task's work, after its checkpoint, is expected to end within the pass. */
-type Scope = { observer?: WatchObserver; context: Pick<WatchEvent, "jobId" | "kind" | "agentId" | "sourceId" | "storyId">; closed: boolean; cleanups: Set<() => void>; signal?: AbortSignal; restFits?: () => boolean };
+/** `inferences`: calls made to the model so far. */
+type Scope = { observer?: WatchObserver; context: Pick<WatchEvent, "jobId" | "kind" | "agentId" | "sourceId" | "storyId">; closed: boolean; cleanups: Set<() => void>; signal?: AbortSignal; restFits?: () => boolean; inferences: number };
 const scopes = new AsyncLocalStorage<Scope>();
 export function taskScope(job: Job, observer?: WatchObserver, signal?: AbortSignal, restFits?: () => boolean) {
   const payload = job.payload as { agentId?: string; sourceId?: string; storyId?: string } | null;
-  const scope: Scope = { observer, context: { jobId: job.id, kind: job.kind, agentId: payload?.agentId, sourceId: payload?.sourceId, storyId: payload?.storyId }, closed: false, cleanups: new Set(), signal, restFits };
+  const scope: Scope = { observer, context: { jobId: job.id, kind: job.kind, agentId: payload?.agentId, sourceId: payload?.sourceId, storyId: payload?.storyId }, closed: false, cleanups: new Set(), signal, restFits, inferences: 0 };
   return {
     run: <T>(work: () => T) => scopes.run(scope, work),
     emit: (event: WatchEvent) => { if (!scope.closed) emit(observer, { ...scope.context, ...event }); },
     close: () => { for (const cleanup of scope.cleanups) cleanup(); scope.closed = true; },
+    /** Whether the task has called the model. */
+    inferred: () => scope.inferences > 0,
   };
 }
 /** Signal of the running worker task, aborted when the worker stops it; undefined outside a task. */
@@ -143,6 +146,7 @@ export function observeBinding(binding: LLMBinding): LLMBinding {
   return { ...binding, inference: { async complete(given) {
     const scope = scopes.getStore();
     const request = given.signal || !scope?.signal ? given : { ...given, signal: scope.signal };
+    if (scope) scope.inferences++;
     if (!scope?.observer || scope.closed) {
       // No observer: the step still learns its model and duration.
       const started = performance.now();
