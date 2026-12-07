@@ -295,6 +295,10 @@ raisons). Fonctions exportées : `fairKeyOf`, `scoreOf`, `nextJob`,
    tard en 2ᵉ position ; avec 3 agents en arriéré, ordre A, B, C, A, B, C.
 2. Un job majeur frais passe devant les jobs ordinaires récents de tous les agents.
 3. Un job ordinaire créé il y a 2 h passe devant un job majeur frais.
+   *Amendé par TIM-158 (PR #13)* : vrai au sein d’un même agent seulement. Entre
+   agents, le vieillissement compte l’attente d’une clé depuis son dernier tour,
+   pas l’âge de son arriéré : un agent qui attend depuis 60 min rejoint la bande
+   d’un job majeur frais d’un autre agent (voir `docs/watch.md`, Priorités).
 4. Un job différé par `wait()` puis redevenu dû garde son ancienneté (score
    calculé sur `created_at`).
 5. `XI_INFERENCE_CONCURRENCY`, `SYSTEM_CONCURRENCY` et la limite de diffusion

@@ -14,6 +14,7 @@ import { createSystemTasks, MAX_OPEN_REQUESTS, systemTaskHandler } from "../src/
 import { createTopicStore } from "../src/lib/topics/store";
 import { InferenceUnavailableError, type ChatRequest } from "../src/lib/watch/inference";
 import { createJobQueue, PRIORITY } from "../src/lib/watch/jobs";
+import { ledgerKey } from "../src/lib/watch/scheduling";
 import type { LLMBinding } from "../src/lib/watch/llm-binding";
 import { drainLimits, listRuns, SYSTEM_TASK_KIND } from "../src/lib/watch/orchestrator";
 import { drainJobs, tick } from "../src/lib/watch/worker";
@@ -211,7 +212,11 @@ test("system tasks never starve editorial jobs: aging, the system share of infer
   db.prepare("UPDATE watch_job SET created_at = ? WHERE key = ?").run(now() - 40 * 60_000, "evaluate:old");
   for (let i = 0; i < 3; i++) await service.request(`user-${i}`, "konstruktor", probe());
   const inference = ["evaluate-story", SYSTEM_TASK_KIND];
-  // An editorial evaluation waiting 40 minutes ranks above fresh interactive requests.
+  // The editorial agent last had the model 40 minutes ago, the requesters a minute ago: an agent waiting that long
+  // for the model ranks above fresh interactive requests (aging counts the wait for a turn, not the backlog's age).
+  const served = db.prepare("INSERT INTO watch_fairness (fair_key, last_served_at, served) VALUES (?, ?, 1)");
+  for (const { kind, fair_key } of db.prepare<[], { kind: string; fair_key: string }>("SELECT DISTINCT kind, fair_key FROM watch_job").all())
+    served.run(ledgerKey(fair_key, kind, true), now() - (kind === "evaluate-story" ? 40 : 1) * 60_000);
   assert.equal(queue.claim(inference, 60_000, drainLimits(1))!.kind, "evaluate-story");
   assert.equal(queue.claim(inference, 60_000, drainLimits(1)), null, "one inference slot, taken");
   // With more slots, system tasks still take one at most: the rest stays for editorial work.

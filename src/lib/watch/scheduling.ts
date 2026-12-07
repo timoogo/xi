@@ -25,25 +25,51 @@ export type Served = ReadonlyMap<string, number>;
 export type Reason = "major" | "aged" | "stage" | "manual" | "fair-turn" | "manual-order" | "priority-override" | "order";
 export type Pick = { job: Candidate; slot: { fairKey: string; band: number; score: number }; reasons: Reason[] };
 
-export function scoreOf(candidate: Candidate, now: number) {
+/** A job's base priority: its own (or its override), plus its stage bonus; overrides never reach the major band. */
+function baseOf(candidate: Candidate) {
   const bonus = STAGE_BONUS[candidate.kind] ?? 0;
-  const base = candidate.override?.priority == null ? candidate.priority + bonus : Math.min(candidate.override.priority + bonus, PRIORITY.major - 1);
-  const aging = Math.min(Math.max(0, Math.floor((now - candidate.createdAt) / AGING_MS)), MAX_AGING);
-  const score = base + aging;
+  return candidate.override?.priority == null ? candidate.priority + bonus : Math.min(candidate.override.priority + bonus, PRIORITY.major - 1);
+}
+const agingOf = (since: number, now: number) => Math.min(Math.max(0, Math.floor((now - since) / AGING_MS)), MAX_AGING);
+
+/** A job's rank among its own fair key's jobs: base priority aged since its creation. */
+export function scoreOf(candidate: Candidate, now: number) {
+  const score = baseOf(candidate) + agingOf(candidate.createdAt, now);
   return { score, band: Math.floor(score / BAND_WIDTH) };
 }
 
+/** Within one fair key: the highest aged score, then the oldest. */
+function better(a: Candidate, b: Candidate, now: number) {
+  const x = scoreOf(a, now).score, y = scoreOf(b, now).score;
+  return x > y || (x === y && (a.createdAt < b.createdAt || (a.createdAt === b.createdAt && a.rowid < b.rowid)));
+}
+
+/**
+ * Next job. First the fair key whose turn it is: the highest band of its best base priority (urgent and manual
+ * work first) plus one point per AGING_MS since that key was last served (a key never served counts as having
+ * waited the longest), then the least recently served. Then that key's own job, ranked by base priority aged since
+ * its creation. The age of a key's backlog thus never puts it ahead of other keys: aging orders a key's own jobs,
+ * and the wait since a key's last turn bounds how long urgent or manual work of others can keep it waiting.
+ */
 export function nextJob(candidates: readonly Candidate[], served: Served, now: number): Pick | null {
-  let winner: Candidate | undefined;
+  const best = new Map<string, Candidate>(), top = new Map<string, number>();
   for (const candidate of candidates) {
-    if (!winner) { winner = candidate; continue; }
-    const a = scoreOf(candidate, now), b = scoreOf(winner, now);
-    const aServed = served.get(candidate.fairKey) ?? 0, bServed = served.get(winner.fairKey) ?? 0;
-    if (a.band > b.band || (a.band === b.band && (aServed < bServed || (aServed === bServed &&
-      (a.score > b.score || (a.score === b.score && (candidate.createdAt < winner.createdAt || (candidate.createdAt === winner.createdAt && candidate.rowid < winner.rowid)))))))) winner = candidate;
+    const current = best.get(candidate.fairKey);
+    if (!current || better(candidate, current, now)) best.set(candidate.fairKey, candidate);
+    top.set(candidate.fairKey, Math.max(top.get(candidate.fairKey) ?? -Infinity, baseOf(candidate)));
+  }
+  const slotOf = (key: string) => {
+    const lastServed = served.get(key) ?? 0;
+    const score = top.get(key)! + (lastServed ? agingOf(lastServed, now) : MAX_AGING);
+    return { score, band: Math.floor(score / BAND_WIDTH), lastServed };
+  };
+  let winner: Candidate | undefined, slot: ReturnType<typeof slotOf> | undefined;
+  for (const [key, candidate] of best) {
+    const next = slotOf(key);
+    if (!winner || !slot || next.band > slot.band || (next.band === slot.band && (next.lastServed < slot.lastServed || (next.lastServed === slot.lastServed &&
+      (next.score > slot.score || (next.score === slot.score && better(candidate, winner, now))))))) { winner = candidate; slot = next; }
   }
   if (!winner) return null;
-  const slotScore = scoreOf(winner, now);
   let job = winner;
   // Explicit ranking of the winning major job expresses consent to substitution.
   const protectedMajor = winner.priority >= PRIORITY.major && winner.override?.rank == null && winner.override?.priority == null;
@@ -61,5 +87,5 @@ export function nextJob(candidates: readonly Candidate[], served: Served, now: n
   if (STAGE_BONUS[job.kind]) reasons.push("stage");
   if (job.priority === PRIORITY.manual) reasons.push("manual");
   reasons.push("fair-turn");
-  return { job, slot: { fairKey: winner.fairKey, ...slotScore }, reasons };
+  return { job, slot: { fairKey: winner.fairKey, score: slot!.score, band: slot!.band }, reasons };
 }

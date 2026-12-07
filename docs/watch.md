@@ -95,8 +95,9 @@ valeurs par agent peuvent borner le volume à 1 000 articles intégrés et 200
 évaluations par cycle. Les commandes `collect` et `evaluate` posent une demande
 persistante, dédupliquée et exécutée par le worker normal.
 
-Le scheduler choisit d’abord un propriétaire par round-robin au sein de la bande
-de priorité la plus haute. Si ce propriétaire a une surcharge d’ordre manuel,
+Le scheduler choisit d’abord une clé d’équité (un agent) selon sa priorité de
+base et son attente depuis son dernier tour, puis la tâche de cet agent (voir
+Priorités). Si ce propriétaire a une surcharge d’ordre manuel,
 sa tâche éligible la mieux classée occupe ce créneau ; le tour du propriétaire
 ne se perd pas. Chaque clé d’équité a des tours séparés dans `watch_fairness` :
 l’accès au modèle (`llm:<clé>`, tâches qui infèrent : évaluation, rédaction,
@@ -169,17 +170,33 @@ ne travaille que s’il a du travail (le Bloub n’est jamais forcé à `working
   jusqu’à la prochaine ouverture, sans consommer d’essai. Admise : elle doit
   finir avant la fin de plage + tolérance (30 min par défaut) ; au-delà, elle
   est interrompue proprement (étapes déjà persistées) et reprise plus tard.
-- **Priorités** : événement majeur 10, manuel 5, ordinaire 0, plus un
-  vieillissement d’un point toutes les 6 min (20 au plus) : aucune famine.
-  La rédaction d’un candidat déjà accepté (`draft-candidate`) reçoit un bonus
-  d’étape de 9 : juste sous un événement majeur frais, devant les évaluations
-  en attente. Une réévaluation massive (« Relancer les analyses suspendues »)
-  est planifiée en priorité ordinaire ; une relance ciblée reste manuelle (5).
-  Le vieillissement s’applique toujours : une évaluation qui attend nettement
-  plus longtemps qu’une rédaction passe d’abord, et une rédaction attend au
-  plus ~66 min derrière un arriéré, quelle que soit sa taille. Aucune tâche en
-  cours n’est interrompue ; la limite de concurrence d’inférence (Ollama) est
-  inchangée. Une actualité déjà trop ancienne pour sa voie (`MAX_AGE`) n’est
+- **Priorités** : événement majeur 10, manuel 5, ordinaire 0. La rédaction d’un
+  candidat déjà accepté (`draft-candidate`) reçoit un bonus d’étape de 9 : juste
+  sous un événement majeur, devant les évaluations. Une réévaluation massive
+  (« Relancer les analyses suspendues ») est planifiée en priorité ordinaire ;
+  une relance ciblée reste manuelle (5).
+- **Choix de l’agent, puis de sa tâche** (`scheduling.ts` `nextJob`) : le
+  créneau va d’abord à une clé d’équité (un agent), puis à l’une de ses tâches.
+  - La clé : sa meilleure priorité de base, plus un point par 6 min d’attente
+    depuis son dernier tour (20 au plus ; une clé jamais servie compte comme
+    ayant attendu le plus), par bandes de 5 ; à bande égale, la moins
+    récemment servie. L’ancienneté de l’arriéré d’un agent ne le fait donc
+    jamais passer devant les autres : il n’y a plus de FIFO global au-delà de
+    2 h.
+  - Sa tâche : priorité de base plus un point par 6 min depuis sa création (20
+    au plus), puis la plus ancienne. Le vieillissement n’ordonne que les tâches
+    d’un même agent : une tâche ordinaire passe devant un flux de tâches
+    manuelles fraîches du même agent après 30 min, devant des tâches majeures
+    après 60 min, et une rédaction attend au plus ~66 min derrière l’arriéré de
+    son agent.
+  - Anti-famine entre agents : le travail urgent ou manuel d’un agent passe
+    d’abord, mais un autre agent qui attend son tour depuis 30 min rejoint la
+    bande du travail manuel et depuis 60 min celle d’un événement majeur ; à
+    bande égale, il passe parce qu’il a été servi moins récemment. Un flux
+    continu de tâches urgentes ne retient donc les autres agents qu’une heure
+    au plus. Aucune tâche en cours n’est interrompue ; la limite de concurrence
+    d’inférence (Ollama) est inchangée.
+- Une actualité déjà trop ancienne pour sa voie (`MAX_AGE`) n’est
   ni planifiée en rédaction ni rédigée : le candidat est suspendu avec la
   raison, sans appel au modèle.
 - **Rédaction hors calendrier de veille** : un candidat déjà accepté est
